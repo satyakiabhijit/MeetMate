@@ -91,6 +91,8 @@ struct SettingsBridge {
     groq_models: Vec<ModelInfo>,
     models_status: String,
     apply_ai_requested: bool,
+    apply_ai_status: Option<Result<String, String>>,
+    apply_ai_saved_at: Option<Instant>,
     test_gemini_requested: bool,
     test_groq_requested: bool,
     test_answer_requested: bool,
@@ -319,6 +321,8 @@ impl OverlayApp {
             groq_models: groq_models.clone(),
             models_status: models_status.clone(),
             apply_ai_requested: false,
+            apply_ai_status: None,
+            apply_ai_saved_at: None,
             test_gemini_requested: false,
             test_groq_requested: false,
             test_answer_requested: false,
@@ -1122,12 +1126,21 @@ impl OverlayApp {
 
                 self.push_answer_config();
 
-                self.transient_notice = match (save_gemini_res, save_groq_res, save_cfg_res) {
+                match (save_gemini_res, save_groq_res, save_cfg_res) {
                     (Ok(()), Ok(()), Ok(())) => {
-                        Some("Saved API keys & context (persists across updates)".to_string())
+                        bridge.apply_ai_status =
+                            Some(Ok("Saved — API keys & context applied.".to_string()));
+                        bridge.apply_ai_saved_at = Some(Instant::now());
+                        self.transient_notice =
+                            Some("Saved API keys & context (persists across updates)".to_string());
                     }
-                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Some(e),
-                };
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                        bridge.apply_ai_status = Some(Err(e.clone()));
+                        bridge.apply_ai_saved_at = None;
+                        self.transient_notice = Some(e);
+                    }
+                }
+                (self.repaint_cb)();
             }
             if bridge.check_update_requested {
                 bridge.check_update_requested = false;
@@ -2353,12 +2366,20 @@ impl OverlayApp {
                                                 .color(TEXT_MUTED),
                                         );
                                         let edit_w = (ui.available_width() - 96.0).max(70.0);
-                                        ui.add_sized(
-                                            [edit_w, 22.0],
-                                            egui::TextEdit::singleline(&mut state.gemini_key_draft)
+                                        if ui
+                                            .add_sized(
+                                                [edit_w, 22.0],
+                                                egui::TextEdit::singleline(
+                                                    &mut state.gemini_key_draft,
+                                                )
                                                 .password(!state.show_gemini_key)
                                                 .hint_text("Gemini API key (STT)"),
-                                        );
+                                            )
+                                            .changed()
+                                        {
+                                            state.apply_ai_status = None;
+                                            state.apply_ai_saved_at = None;
+                                        }
                                         if ui
                                             .small_button(if state.show_gemini_key {
                                                 "Hide"
@@ -2411,12 +2432,20 @@ impl OverlayApp {
                                                 .color(TEXT_MUTED),
                                         );
                                         let edit_w = (ui.available_width() - 96.0).max(70.0);
-                                        ui.add_sized(
-                                            [edit_w, 22.0],
-                                            egui::TextEdit::singleline(&mut state.groq_key_draft)
+                                        if ui
+                                            .add_sized(
+                                                [edit_w, 22.0],
+                                                egui::TextEdit::singleline(
+                                                    &mut state.groq_key_draft,
+                                                )
                                                 .password(!state.show_groq_key)
                                                 .hint_text("Groq free key (console.groq.com)"),
-                                        );
+                                            )
+                                            .changed()
+                                        {
+                                            state.apply_ai_status = None;
+                                            state.apply_ai_saved_at = None;
+                                        }
                                         if ui
                                             .small_button(if state.show_groq_key {
                                                 "Hide"
@@ -2468,11 +2497,19 @@ impl OverlayApp {
                                                 .size(12.0)
                                                 .color(TEXT_MUTED),
                                         );
-                                        ui.add_sized(
-                                            [76.0, 22.0],
-                                            egui::TextEdit::singleline(&mut state.language_draft)
+                                        if ui
+                                            .add_sized(
+                                                [76.0, 22.0],
+                                                egui::TextEdit::singleline(
+                                                    &mut state.language_draft,
+                                                )
                                                 .hint_text("en-US"),
-                                        );
+                                            )
+                                            .changed()
+                                        {
+                                            state.apply_ai_status = None;
+                                            state.apply_ai_saved_at = None;
+                                        }
                                         ui.label(
                                             RichText::new(format!("STT: {}", state.stt_model))
                                                 .size(11.0)
@@ -2619,15 +2656,34 @@ impl OverlayApp {
                                         }
                                     });
                                     ui.add_space(3.0);
-                                    ui.add_sized(
-                                        [ui.available_width(), 58.0],
-                                        egui::TextEdit::multiline(&mut state.context_notes_draft)
-                                            .hint_text("Upload your PDF in Gemini/ChatGPT/Claude above, then paste the summary here..."),
-                                    );
+                                    if ui
+                                        .add_sized(
+                                            [ui.available_width(), 58.0],
+                                            egui::TextEdit::multiline(&mut state.context_notes_draft)
+                                                .hint_text("Upload your PDF in Gemini/ChatGPT/Claude above, then paste the summary here..."),
+                                        )
+                                        .changed()
+                                    {
+                                        state.apply_ai_status = None;
+                                        state.apply_ai_saved_at = None;
+                                    }
                                     ui.add_space(6.0);
 
+                                    let just_saved = state
+                                        .apply_ai_saved_at
+                                        .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+                                    if just_saved {
+                                        popup_ctx.request_repaint_after(Duration::from_millis(250));
+                                    }
+
                                     ui.horizontal_wrapped(|ui| {
-                                        if accent_button(ui, "Save & Apply", true).clicked() {
+                                        let save_label = if just_saved {
+                                            "✓ Saved"
+                                        } else {
+                                            "Save & Apply"
+                                        };
+                                        if accent_button(ui, save_label, true).clicked() {
+                                            state.apply_ai_status = None;
                                             state.apply_ai_requested = true;
                                             need_root_repaint = true;
                                         }
@@ -2641,6 +2697,18 @@ impl OverlayApp {
                                                 .color(TEXT_MUTED),
                                         );
                                     });
+                                    if let Some(res) = &state.apply_ai_status {
+                                        let (msg, color) = match res {
+                                            Ok(ok) => (ok.as_str(), LISTENING_GREEN),
+                                            Err(err) => (err.as_str(), ERROR_RED),
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(msg).size(11.0).color(color),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
                                     ui.add_space(4.0);
                                     render_stt_status_line(ui, "Them", &state.them_stt_state);
                                     render_stt_status_line(ui, "Me", &state.me_stt_state);
