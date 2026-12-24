@@ -7,6 +7,10 @@ use eframe::egui::{
 
 // MeetMate — Dark Neutral Glass Design Tokens
 pub const WINDOW_BG: Color32 = Color32::from_rgb(0x16, 0x19, 0x1F);
+pub const SETTINGS_WINDOW_BG: Color32 = Color32::from_rgb(0x0B, 0x0F, 0x1A);
+pub const SETTINGS_SIDEBAR_BG: Color32 = Color32::from_rgb(0x11, 0x1B, 0x2B);
+pub const SETTINGS_CARD_BG: Color32 = Color32::from_rgb(0x1B, 0x20, 0x27);
+pub const SETTINGS_INPUT_BG: Color32 = Color32::from_rgb(0x14, 0x1A, 0x22);
 pub const TOOLBAR_BG: Color32 = Color32::from_rgb(0x20, 0x24, 0x2B);
 pub const QUESTION_STRIP_BG: Color32 = Color32::from_rgb(0x1C, 0x21, 0x28);
 pub const ANSWER_CARD_BG: Color32 = Color32::from_rgb(0x25, 0x2A, 0x32);
@@ -68,7 +72,7 @@ pub fn install_windows_fonts(ctx: &egui::Context) {
 }
 
 /// Configure MeetMate neutral dark glass visuals on an egui context.
-pub fn configure_glass_visuals(ctx: &egui::Context) {
+fn base_glass_visuals() -> egui::Visuals {
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = with_alpha(TOOLBAR_BG, 245);
     visuals.window_stroke = Stroke::new(1.0, CARD_BORDER);
@@ -99,7 +103,28 @@ pub fn configure_glass_visuals(ctx: &egui::Context) {
     visuals.widgets.active.weak_bg_fill = PRIMARY_ACCENT;
     visuals.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
     visuals.widgets.active.corner_radius = CornerRadius::same(BUTTON_RADIUS);
+    visuals
+}
 
+pub fn configure_glass_visuals(ctx: &egui::Context) {
+    ctx.set_visuals(base_glass_visuals());
+}
+
+/// Configure MeetMate Settings window visuals (`#0B0F1A` / `#141A22` / `#7955F5` + focus rings).
+pub fn configure_settings_visuals(ctx: &egui::Context) {
+    let mut visuals = base_glass_visuals();
+    visuals.extreme_bg_color = SETTINGS_INPUT_BG;
+    visuals.text_edit_bg_color = Some(SETTINGS_INPUT_BG);
+    visuals.widgets.inactive.bg_fill = SETTINGS_INPUT_BG;
+    visuals.widgets.inactive.weak_bg_fill = SETTINGS_INPUT_BG;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, CARD_BORDER);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(10);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BUTTON_HOVER);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(10);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5, PRIMARY_ACCENT);
+    visuals.widgets.active.corner_radius = CornerRadius::same(10);
+    visuals.selection.bg_fill = with_alpha(PRIMARY_ACCENT, 190);
+    visuals.selection.stroke = Stroke::new(1.5, BUTTON_HOVER);
     ctx.set_visuals(visuals);
 }
 
@@ -117,6 +142,14 @@ pub enum HeaderIcon {
     Close,
     ChevronUp,
     ChevronDown,
+    Gear,
+    Speaker,
+    Chip,
+    Palette,
+    Shield,
+    Keyboard,
+    Reset,
+    Info,
 }
 
 /// Paint a crisp Apple SF-Symbols-inspired outline vector icon centered at `c`.
@@ -255,7 +288,139 @@ pub fn draw_vector_icon(p: &egui::Painter, c: Pos2, icon: HeaderIcon, color: Col
                 stroke,
             );
         }
+        HeaderIcon::Gear => {
+            p.circle_stroke(c, 3.0, stroke);
+            for i in 0..6 {
+                let a = (i as f32) * std::f32::consts::TAU / 6.0;
+                let dir = Vec2::new(a.cos(), a.sin());
+                p.line_segment([c + dir * 4.2, c + dir * 6.0], stroke);
+            }
+        }
+        HeaderIcon::Speaker => {
+            let pts = vec![
+                Pos2::new(c.x - 5.2, c.y - 2.2),
+                Pos2::new(c.x - 2.6, c.y - 2.2),
+                Pos2::new(c.x + 0.5, c.y - 4.6),
+                Pos2::new(c.x + 0.5, c.y + 4.6),
+                Pos2::new(c.x - 2.6, c.y + 2.2),
+                Pos2::new(c.x - 5.2, c.y + 2.2),
+            ];
+            p.add(egui::Shape::closed_line(pts, stroke));
+            p.line_segment([Pos2::new(c.x + 3.0, c.y - 2.5), Pos2::new(c.x + 3.0, c.y + 2.5)], stroke);
+            p.line_segment([Pos2::new(c.x + 5.2, c.y - 4.2), Pos2::new(c.x + 5.2, c.y + 4.2)], stroke);
+        }
+        HeaderIcon::Chip => {
+            let box_r = Rect::from_center_size(c, Vec2::splat(8.5));
+            p.rect_stroke(box_r, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+            p.rect_stroke(
+                Rect::from_center_size(c, Vec2::splat(3.5)),
+                CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            for d in [-2.2_f32, 2.2] {
+                p.line_segment([Pos2::new(c.x + d, c.y - 4.3), Pos2::new(c.x + d, c.y - 6.2)], stroke);
+                p.line_segment([Pos2::new(c.x + d, c.y + 4.3), Pos2::new(c.x + d, c.y + 6.2)], stroke);
+                p.line_segment([Pos2::new(c.x - 4.3, c.y + d), Pos2::new(c.x - 6.2, c.y + d)], stroke);
+                p.line_segment([Pos2::new(c.x + 4.3, c.y + d), Pos2::new(c.x + 6.2, c.y + d)], stroke);
+            }
+        }
+        HeaderIcon::Palette => {
+            p.circle_stroke(c, 5.5, stroke);
+            p.circle_filled(Pos2::new(c.x - 2.2, c.y - 1.6), 1.0, color);
+            p.circle_filled(Pos2::new(c.x + 1.4, c.y - 2.4), 1.0, color);
+            p.circle_filled(Pos2::new(c.x + 2.4, c.y + 0.8), 1.0, color);
+        }
+        HeaderIcon::Shield => {
+            let pts = vec![
+                Pos2::new(c.x, c.y - 5.8),
+                Pos2::new(c.x + 4.8, c.y - 3.6),
+                Pos2::new(c.x + 4.2, c.y + 1.5),
+                Pos2::new(c.x, c.y + 5.6),
+                Pos2::new(c.x - 4.2, c.y + 1.5),
+                Pos2::new(c.x - 4.8, c.y - 3.6),
+            ];
+            p.add(egui::Shape::closed_line(pts, stroke));
+        }
+        HeaderIcon::Keyboard => {
+            let kb = Rect::from_center_size(c, Vec2::new(12.0, 8.0));
+            p.rect_stroke(kb, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+            for dx in [-3.2_f32, 0.0, 3.2] {
+                p.circle_filled(Pos2::new(c.x + dx, c.y - 1.2), 0.8, color);
+            }
+            p.line_segment([Pos2::new(c.x - 3.0, c.y + 1.6), Pos2::new(c.x + 3.0, c.y + 1.6)], stroke);
+        }
+        HeaderIcon::Reset => {
+            p.circle_stroke(c, 4.5, stroke);
+            p.line_segment([Pos2::new(c.x + 2.5, c.y - 5.2), Pos2::new(c.x + 4.8, c.y - 2.5)], stroke);
+        }
+        HeaderIcon::Info => {
+            p.circle_stroke(c, 5.5, stroke);
+            p.circle_filled(Pos2::new(c.x, c.y - 2.4), 0.9, color);
+            p.line_segment([Pos2::new(c.x, c.y - 0.5), Pos2::new(c.x, c.y + 3.0)], stroke);
+        }
     }
+}
+
+/// Draw an outline section/sidebar icon directly in a 16×16 box.
+pub fn paint_outline_icon(ui: &mut egui::Ui, icon: HeaderIcon, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+    draw_vector_icon(ui.painter(), rect.center(), icon, color);
+}
+
+/// Sidebar / tab navigation button for Settings (`#7955F5` filled when selected).
+pub fn settings_nav_button(
+    ui: &mut egui::Ui,
+    icon: HeaderIcon,
+    label: &str,
+    active: bool,
+    width: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
+    let hovered = resp.hovered();
+    let fill = if active {
+        PRIMARY_ACCENT
+    } else if hovered {
+        with_alpha(CARD_BORDER, 90)
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(10), fill);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            Stroke::new(1.5, BUTTON_HOVER),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let fg = if active {
+        Color32::WHITE
+    } else if hovered {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    draw_vector_icon(
+        ui.painter(),
+        Pos2::new(rect.left() + 18.0, rect.center().y),
+        icon,
+        fg,
+    );
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(13.0),
+        fg,
+    );
+    ui.painter().galley(
+        Pos2::new(rect.left() + 34.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+    resp
 }
 
 /// Compact square icon button for toolbar and panel controls.
