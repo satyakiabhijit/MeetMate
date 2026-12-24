@@ -65,6 +65,7 @@ jobs:
           $clean = $tag.TrimStart('v', 'V')
           if ("${{ github.ref_type }}" -eq "tag" -or "${{ inputs.release_tag }}" -ne "") {
             (Get-Content Cargo.toml -Raw) -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$clean`"" | Set-Content Cargo.toml -NoNewline
+            cargo update --package meeting-copilot --offline
           }
           Write-Output "tag=$tag" >> $env:GITHUB_OUTPUT
           Write-Output "version=$clean" >> $env:GITHUB_OUTPUT
