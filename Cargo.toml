@@ -2,7 +2,11 @@
 name = "meeting-copilot"
 version = "0.1.0"
 edition = "2024"
-description = "Windows desktop Meeting Copilot overlay excluded from screen capture"
+description = "MeetMate — Windows desktop AI meeting assistant excluded from screen capture"
+
+[[bin]]
+name = "MeetMate"
+path = "src/main.rs"
 
 [dependencies]
 base64 = "0.23.1"
@@ -25,6 +29,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",

@@ -232,7 +232,9 @@ fn launch_staged_update(asset_path: &PathBuf) -> Result<(), String> {
             "@echo off\r\n\
              timeout /t 2 /nobreak >nul\r\n\
              \"{}\" /SILENT /CLOSEAPPLICATIONS /NORESTART\r\n\
-             if exist \"%LOCALAPPDATA%\\Programs\\MeetMate\\meeting-copilot.exe\" (\r\n\
+             if exist \"%LOCALAPPDATA%\\Programs\\MeetMate\\MeetMate.exe\" (\r\n\
+               start \"\" \"%LOCALAPPDATA%\\Programs\\MeetMate\\MeetMate.exe\"\r\n\
+             ) else if exist \"%LOCALAPPDATA%\\Programs\\MeetMate\\meeting-copilot.exe\" (\r\n\
                start \"\" \"%LOCALAPPDATA%\\Programs\\MeetMate\\meeting-copilot.exe\"\r\n\
              ) else (\r\n\
                start \"\" \"{}\"\r\n\

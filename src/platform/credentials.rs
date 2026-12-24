@@ -1,6 +1,7 @@
 use keyring::Entry;
 
-const SERVICE_NAME: &str = "MeetingCopilot";
+const SERVICE_NAME: &str = "MeetMate";
+const LEGACY_SERVICE_NAME: &str = "MeetingCopilot";
 
 #[derive(Debug, Clone, Copy)]
 pub enum ApiKeySlot {
@@ -17,14 +18,19 @@ impl ApiKeySlot {
     }
 }
 
-/// Load a saved API key from Windows Credential Manager, falling back to environment variables.
-/// Never logs the key value.
+/// Load a saved API key from Windows Credential Manager (checking MeetMate then legacy service),
+/// falling back to environment variables. Never logs the key value.
 pub fn load_api_key(slot: ApiKeySlot, env_fallbacks: &[&str]) -> String {
-    if let Ok(entry) = Entry::new(SERVICE_NAME, slot.account_name())
-        && let Ok(secret) = entry.get_password()
-        && !secret.trim().is_empty()
-    {
-        return secret;
+    for service in [SERVICE_NAME, LEGACY_SERVICE_NAME] {
+        if let Ok(entry) = Entry::new(service, slot.account_name())
+            && let Ok(secret) = entry.get_password()
+            && !secret.trim().is_empty()
+        {
+            if service == LEGACY_SERVICE_NAME {
+                let _ = save_raw(SERVICE_NAME, slot.account_name(), &secret);
+            }
+            return secret;
+        }
     }
 
     for var in env_fallbacks {

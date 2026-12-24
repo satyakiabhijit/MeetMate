@@ -546,7 +546,7 @@ pub async fn stream_answer(
                 }],
                 "generationConfig": {
                     "temperature": 0.3,
-                    "maxOutputTokens": 380
+                    "maxOutputTokens": 700
                 }
             });
             if !system_text.is_empty() {
@@ -566,7 +566,7 @@ pub async fn stream_answer(
                 "model": model_id.trim(),
                 "stream": true,
                 "temperature": 0.3,
-                "max_tokens": 380,
+                "max_tokens": 700,
                 "messages": messages,
             });
 

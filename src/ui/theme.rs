@@ -8,7 +8,9 @@ use eframe::egui::{
 // MeetMate — Windows 11 Glass Overlay Color Palette
 pub const WINDOW_BG: Color32 = Color32::from_rgb(0x0B, 0x0F, 0x1A);
 pub const ANSWER_CARD_BG: Color32 = Color32::from_rgb(0x1E, 0x29, 0x3B);
+pub const ANSWER_CARD_BRIGHT_BG: Color32 = Color32::from_rgb(0x21, 0x2D, 0x45);
 pub const TRANSCRIPT_CARD_BG: Color32 = Color32::from_rgb(0x0F, 0x17, 0x2A);
+pub const TRANSCRIPT_CARD_QUIET_BG: Color32 = Color32::from_rgb(0x0C, 0x12, 0x20);
 pub const CARD_BORDER: Color32 = Color32::from_rgb(0x33, 0x41, 0x55);
 pub const PRIMARY_ACCENT: Color32 = Color32::from_rgb(0x63, 0x66, 0xF1);
 pub const BUTTON_HOVER: Color32 = Color32::from_rgb(0x7C, 0x8C, 0xFF);
@@ -27,6 +29,8 @@ pub const BUTTON_RADIUS: u8 = 8;
 pub const PILL_RADIUS: u8 = 255;
 pub const OUTER_PADDING: i8 = 16;
 pub const CARD_PADDING: i8 = 12;
+pub const ANSWER_CARD_PADDING: i8 = 16;
+pub const TRANSCRIPT_CARD_PADDING: i8 = 10;
 pub const SECTION_SPACING: f32 = 12.0;
 pub const CONTROL_SPACING: f32 = 8.0;
 
@@ -98,6 +102,7 @@ pub enum HeaderIcon {
     Pause,
     Play,
     Trash,
+    Export,
     Settings,
     Minimize,
     Close,
@@ -173,6 +178,33 @@ pub fn icon_button(ui: &mut egui::Ui, icon: HeaderIcon, tooltip: &str) -> egui::
             let body = Rect::from_center_size(Pos2::new(c.x, c.y + 1.5), Vec2::new(8.5, 8.0));
             p.rect_stroke(body, CornerRadius::same(1), stroke, egui::StrokeKind::Middle);
         }
+        HeaderIcon::Export => {
+            // Upward arrow out of tray icon for exporting session.
+            p.line_segment(
+                [Pos2::new(c.x, c.y + 2.0), Pos2::new(c.x, c.y - 5.2)],
+                stroke,
+            );
+            p.line_segment(
+                [Pos2::new(c.x - 3.2, c.y - 2.2), Pos2::new(c.x, c.y - 5.4)],
+                stroke,
+            );
+            p.line_segment(
+                [Pos2::new(c.x + 3.2, c.y - 2.2), Pos2::new(c.x, c.y - 5.4)],
+                stroke,
+            );
+            p.line_segment(
+                [Pos2::new(c.x - 5.0, c.y + 2.2), Pos2::new(c.x - 5.0, c.y + 5.0)],
+                stroke,
+            );
+            p.line_segment(
+                [Pos2::new(c.x - 5.0, c.y + 5.0), Pos2::new(c.x + 5.0, c.y + 5.0)],
+                stroke,
+            );
+            p.line_segment(
+                [Pos2::new(c.x + 5.0, c.y + 5.0), Pos2::new(c.x + 5.0, c.y + 2.2)],
+                stroke,
+            );
+        }
         HeaderIcon::Settings => {
             p.circle_stroke(c, 3.3, stroke);
             for i in 0..6 {
@@ -230,6 +262,43 @@ pub fn paint_sparkle_icon(ui: &mut egui::Ui, color: Color32) {
     p.line_segment(
         [Pos2::new(c.x - 5.5, c.y), Pos2::new(c.x + 5.5, c.y)],
         Stroke::new(1.8, color),
+    );
+}
+
+/// Paint a crisp violet-blue checkmark icon aligned with answer bullet text.
+pub fn paint_check_icon(ui: &mut egui::Ui, row_height: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(14.0, row_height), Sense::hover());
+    let c = rect.center();
+    let p = ui.painter();
+    let stroke = Stroke::new(1.8, color);
+    p.line_segment(
+        [Pos2::new(c.x - 4.2, c.y + 0.3), Pos2::new(c.x - 1.2, c.y + 3.4)],
+        stroke,
+    );
+    p.line_segment(
+        [Pos2::new(c.x - 1.2, c.y + 3.4), Pos2::new(c.x + 4.5, c.y - 3.2)],
+        stroke,
+    );
+}
+
+/// Paint a tiny chat bubble icon for Transcript.
+pub fn paint_chat_icon(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+    let c = rect.center();
+    let p = ui.painter();
+    let bubble = Rect::from_center_size(Pos2::new(c.x, c.y - 0.5), Vec2::new(11.0, 8.0));
+    p.rect_stroke(
+        bubble,
+        CornerRadius::same(3),
+        Stroke::new(1.4, color),
+        egui::StrokeKind::Middle,
+    );
+    p.line_segment(
+        [
+            Pos2::new(c.x - 3.0, c.y + 3.5),
+            Pos2::new(c.x - 4.2, c.y + 5.6),
+        ],
+        Stroke::new(1.4, color),
     );
 }
 

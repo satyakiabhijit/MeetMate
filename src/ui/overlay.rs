@@ -13,7 +13,7 @@ use crate::audio::{
     HeadphoneStatus, StreamState, classify_output_device_headphone_status,
 };
 use crate::brain;
-use crate::brain::answer::{AnswerCommand, AnswerConfig, AnswerEvent, AnswerHandle};
+use crate::brain::answer::{AnswerCommand, AnswerConfig, AnswerEvent, AnswerHandle, CodeBlock};
 use crate::brain::llm::{ModelInfo, default_models};
 use crate::brain::speaker::{
     MAX_CONFIDENCE_THRESHOLD, MIN_CONFIDENCE_THRESHOLD, SpeakerCommand, SpeakerEngineState,
@@ -29,11 +29,12 @@ use crate::platform::updater::{self, CURRENT_VERSION, UpdateCheckOutcome, Update
 use crate::stt::gemini_live::GeminiLiveSttProvider;
 use crate::stt::{SttCommand, SttConfig, SttConnectionState, SttEvent, SttHandle};
 use crate::ui::theme::{
-    ANSWER_CARD_BG, BUTTON_HOVER, BUTTON_RADIUS, CARD_BORDER, CARD_PADDING, CARD_RADIUS,
-    CONTROL_SPACING, ERROR_RED, HeaderIcon, LISTENING_GREEN, ME_SPEAKER, OUTER_PADDING,
-    PAUSED_AMBER, PILL_RADIUS, PRIMARY_ACCENT, SECTION_SPACING, TEXT_MUTED, TEXT_PRIMARY,
-    THEM_SPEAKER, TRANSCRIPT_CARD_BG, WINDOW_BG, WINDOW_RADIUS, accent_button,
-    configure_glass_visuals, icon_button, install_windows_fonts, paint_brand_icon,
+    ANSWER_CARD_BG, ANSWER_CARD_BRIGHT_BG, ANSWER_CARD_PADDING, BUTTON_HOVER, BUTTON_RADIUS,
+    CARD_BORDER, CARD_PADDING, CARD_RADIUS, CONTROL_SPACING, ERROR_RED, HeaderIcon, LISTENING_GREEN,
+    ME_SPEAKER, OUTER_PADDING, PAUSED_AMBER, PILL_RADIUS, PRIMARY_ACCENT, SECTION_SPACING,
+    TEXT_MUTED, TEXT_PRIMARY, THEM_SPEAKER, TRANSCRIPT_CARD_BG, TRANSCRIPT_CARD_PADDING,
+    TRANSCRIPT_CARD_QUIET_BG, WINDOW_BG, WINDOW_RADIUS, accent_button, configure_glass_visuals,
+    icon_button, install_windows_fonts, paint_brand_icon, paint_chat_icon, paint_check_icon,
     paint_resize_grip, paint_sparkle_icon, segmented_level_meter, toggle_switch, with_alpha,
 };
 
@@ -55,6 +56,7 @@ struct AnswerEntry {
     question: String,
     raw_text: String,
     summary: Option<String>,
+    code_blocks: Vec<CodeBlock>,
     bullets: Vec<String>,
     model: Option<String>,
     first_word_ms: Option<u64>,
@@ -116,6 +118,8 @@ struct SettingsBridge {
     rename_requests: Vec<(usize, String)>,
     reset_speakers_requested: bool,
     echo_suppressed_count: usize,
+    export_session_requested: bool,
+    last_export_path: Option<String>,
     update_status: UpdateStatus,
     check_update_requested: bool,
     one_click_update_requested: bool,
@@ -125,6 +129,8 @@ struct SettingsBridge {
 
 pub struct OverlayApp {
     config: AppConfig,
+    config_dirty: bool,
+    last_config_save: Instant,
     tokio_handle: tokio::runtime::Handle,
     repaint_cb: Arc<dyn Fn() + Send + Sync>,
     gemini_api_key: String,
@@ -158,6 +164,7 @@ pub struct OverlayApp {
     me_stt_state: SttConnectionState,
     wav_remaining_secs: Option<f32>,
     last_wav_paths: Option<(String, String)>,
+    last_export_path: Option<String>,
     transcript_store: TranscriptStore,
     recent_questions: Vec<(String, Instant)>,
     answer_history: Vec<AnswerEntry>,
@@ -337,6 +344,8 @@ impl OverlayApp {
             rename_requests: Vec::new(),
             reset_speakers_requested: false,
             echo_suppressed_count: 0,
+            export_session_requested: false,
+            last_export_path: None,
             update_status: initial_update_status.clone(),
             check_update_requested: false,
             one_click_update_requested: false,
@@ -346,6 +355,8 @@ impl OverlayApp {
 
         Self {
             config,
+            config_dirty: false,
+            last_config_save: Instant::now(),
             tokio_handle,
             repaint_cb,
             gemini_api_key,
@@ -379,6 +390,7 @@ impl OverlayApp {
             me_stt_state: initial_stt_state,
             wav_remaining_secs: None,
             last_wav_paths: None,
+            last_export_path: None,
             transcript_store: TranscriptStore::new(),
             recent_questions: Vec::new(),
             answer_history: Vec::new(),
@@ -508,6 +520,9 @@ impl OverlayApp {
             if let Some(summary) = &entry.summary {
                 body.push_str(summary);
                 body.push('\n');
+            }
+            for block in &entry.code_blocks {
+                body.push_str(&format!("\n```{}\n{}\n```\n", block.language, block.code));
             }
             for b in &entry.bullets {
                 body.push_str(&format!("- {b}\n"));
@@ -722,6 +737,7 @@ impl OverlayApp {
                         question,
                         raw_text: String::new(),
                         summary: None,
+                        code_blocks: Vec::new(),
                         bullets: Vec::new(),
                         model: None,
                         first_word_ms: None,
@@ -749,6 +765,7 @@ impl OverlayApp {
                         entry.raw_text.push_str(&text);
                         let parsed = brain::answer::parse_structured_answer(&entry.raw_text);
                         entry.summary = parsed.summary;
+                        entry.code_blocks = parsed.code_blocks;
                         entry.bullets = parsed.bullets;
                     }
                 }
@@ -767,6 +784,7 @@ impl OverlayApp {
                         entry.first_word_ms = Some(first_word_ms);
                         let parsed = brain::answer::parse_structured_answer(&entry.raw_text);
                         entry.summary = parsed.summary;
+                        entry.code_blocks = parsed.code_blocks;
                         entry.bullets = parsed.bullets;
                         entry.status = AnswerEntryStatus::Completed;
                     }
@@ -851,6 +869,7 @@ impl OverlayApp {
             let should_exit = matches!(st, UpdateStatus::Installing(_));
             self.update_status = st;
             if should_exit {
+                let _ = self.config.save();
                 let _ = self
                     .speaker_handle
                     .cmd_tx
@@ -877,16 +896,72 @@ impl OverlayApp {
         tracing::info!("Cleared overlay content, cancelled answers, and deleted voice embeddings");
     }
 
+    fn export_interview_session(&mut self) {
+        let items: Vec<_> = self.transcript_store.items().iter().cloned().collect();
+        if items.is_empty() && self.answer_history.is_empty() {
+            self.transient_notice = Some("Nothing to export yet".to_string());
+            return;
+        }
+        let timestamp = format_local_timestamp();
+        let md = format_session_markdown(
+            &timestamp,
+            &self.config,
+            &self.transcript_store,
+            &items,
+            &self.answer_history,
+        );
+        match write_session_export(&md, &timestamp) {
+            Ok(path) => {
+                let saved_path = path.display().to_string();
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("session.md")
+                    .to_string();
+                self.last_export_path = Some(saved_path.clone());
+                self.transient_notice = Some(format!("Exported session: {fname}"));
+                tracing::info!(path = %saved_path, "Exported interview session Markdown");
+            }
+            Err(err) => {
+                self.transient_notice = Some(err);
+            }
+        }
+    }
+
     fn sync_settings_bridge(&mut self) {
         let mut pending_sample_q: Option<String> = None;
+        let mut pending_export = false;
+        let mut flush_config_now = false;
 
         if let Ok(mut bridge) = self.settings_bridge.lock() {
-            self.config.overlay_opacity = bridge.overlay_opacity;
-            self.config.font_size = bridge.font_size;
-            self.config.speaker_confidence_threshold = bridge
+            if (bridge.overlay_opacity - self.config.overlay_opacity).abs() > 0.001 {
+                self.config.overlay_opacity = bridge.overlay_opacity;
+                self.config_dirty = true;
+            }
+            if (bridge.font_size - self.config.font_size).abs() > 0.01 {
+                self.config.font_size = bridge.font_size;
+                self.config_dirty = true;
+            }
+            let clamped_thr = bridge
                 .speaker_confidence_threshold
                 .clamp(MIN_CONFIDENCE_THRESHOLD, MAX_CONFIDENCE_THRESHOLD);
-            self.config.headphones_override_confirmed = bridge.headphones_override_confirmed;
+            if (clamped_thr - self.config.speaker_confidence_threshold).abs() > 0.001 {
+                self.config.speaker_confidence_threshold = clamped_thr;
+                self.config_dirty = true;
+            }
+            if bridge.headphones_override_confirmed != self.config.headphones_override_confirmed {
+                self.config.headphones_override_confirmed = bridge.headphones_override_confirmed;
+                self.config_dirty = true;
+            }
+            if bridge.context_notes_draft != self.config.context_notes {
+                self.config.context_notes = bridge.context_notes_draft.clone();
+                self.config_dirty = true;
+                self.push_answer_config();
+            }
+            if bridge.language_draft.trim() != self.config.language_code {
+                self.config.language_code = bridge.language_draft.trim().to_string();
+                self.config_dirty = true;
+            }
             for (speaker_id, new_name) in bridge.rename_requests.drain(..) {
                 self.transcript_store.rename_speaker(speaker_id, &new_name);
             }
@@ -903,30 +978,35 @@ impl OverlayApp {
             }
             if bridge.answer_provider != self.config.answer_provider {
                 self.config.answer_provider = bridge.answer_provider;
+                self.config_dirty = true;
                 self.push_answer_config();
             }
             if !bridge.google_primary_model.is_empty()
                 && bridge.google_primary_model != self.config.google_primary_model
             {
                 self.config.google_primary_model = bridge.google_primary_model.clone();
+                self.config_dirty = true;
                 self.push_answer_config();
             }
             if !bridge.google_backup_model.is_empty()
                 && bridge.google_backup_model != self.config.google_backup_model
             {
                 self.config.google_backup_model = bridge.google_backup_model.clone();
+                self.config_dirty = true;
                 self.push_answer_config();
             }
             if !bridge.groq_primary_model.is_empty()
                 && bridge.groq_primary_model != self.config.groq_primary_model
             {
                 self.config.groq_primary_model = bridge.groq_primary_model.clone();
+                self.config_dirty = true;
                 self.push_answer_config();
             }
             if !bridge.groq_backup_model.is_empty()
                 && bridge.groq_backup_model != self.config.groq_backup_model
             {
                 self.config.groq_backup_model = bridge.groq_backup_model.clone();
+                self.config_dirty = true;
                 self.push_answer_config();
             }
             if self.exclude_from_capture != bridge.exclude_from_capture {
@@ -1024,14 +1104,17 @@ impl OverlayApp {
                     credentials::save_api_key(ApiKeySlot::Gemini, &self.gemini_api_key);
                 let save_groq_res =
                     credentials::save_api_key(ApiKeySlot::Groq, &self.groq_api_key);
+                let save_cfg_res = self.config.save();
+                self.config_dirty = false;
+                self.last_config_save = Instant::now();
 
                 self.push_answer_config();
 
-                self.transient_notice = match (save_gemini_res, save_groq_res) {
-                    (Ok(()), Ok(())) => {
-                        Some("Saved API keys to Windows Credential Manager".to_string())
+                self.transient_notice = match (save_gemini_res, save_groq_res, save_cfg_res) {
+                    (Ok(()), Ok(()), Ok(())) => {
+                        Some("Saved API keys & context (persists across updates)".to_string())
                     }
-                    (Err(e), _) | (_, Err(e)) => Some(e),
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Some(e),
                 };
             }
             if bridge.check_update_requested {
@@ -1071,6 +1154,11 @@ impl OverlayApp {
             if bridge.close_requested {
                 bridge.close_requested = false;
                 self.show_settings = false;
+                flush_config_now = true;
+            }
+            if bridge.export_session_requested {
+                bridge.export_session_requested = false;
+                pending_export = true;
             }
             if bridge.start_wav_requested {
                 bridge.start_wav_requested = false;
@@ -1107,6 +1195,7 @@ impl OverlayApp {
             bridge.models_status = self.models_status.clone();
             bridge.wav_remaining_secs = self.wav_remaining_secs;
             bridge.last_wav_paths = self.last_wav_paths.clone();
+            bridge.last_export_path = self.last_export_path.clone();
             bridge.speaker_engine_state = self.speaker_engine_state.clone();
             bridge.known_speakers = self.transcript_store.known_speakers();
             bridge.echo_suppressed_count = self.transcript_store.echo_suppressed_count;
@@ -1115,8 +1204,25 @@ impl OverlayApp {
             bridge.hotkey_statuses = self.hotkey_statuses.clone();
         }
 
+        if pending_export {
+            self.export_interview_session();
+            if let Ok(mut bridge) = self.settings_bridge.lock() {
+                bridge.last_export_path = self.last_export_path.clone();
+            }
+        }
         if let Some(q) = pending_sample_q {
             self.trigger_answer(q, true);
+        }
+
+        if self.config_dirty
+            && (flush_config_now || self.last_config_save.elapsed() >= Duration::from_secs(2))
+        {
+            if let Err(err) = self.config.save() {
+                tracing::warn!(error = %err, "Failed auto-saving MeetMate config");
+            } else {
+                self.config_dirty = false;
+                self.last_config_save = Instant::now();
+            }
         }
     }
 
@@ -1167,6 +1273,9 @@ impl eframe::App for OverlayApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Err(err) = self.config.save() {
+            tracing::warn!(error = %err, "Failed saving MeetMate config on exit");
+        }
         let _ = self
             .speaker_handle
             .cmd_tx
@@ -1250,7 +1359,7 @@ impl eframe::App for OverlayApp {
 impl OverlayApp {
     fn render_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, on_resize_edge: bool) {
         let total_w = ui.available_width();
-        let right_reserve = 148.0;
+        let right_reserve = 180.0;
         let compact_title = total_w < 430.0;
 
         let header_resp = ui.horizontal(|ui| {
@@ -1264,11 +1373,7 @@ impl OverlayApp {
                     ui.set_clip_rect(ui.max_rect());
                     paint_brand_icon(ui);
                     ui.label(
-                        RichText::new(if compact_title {
-                            "Copilot"
-                        } else {
-                            "Meeting Copilot"
-                        })
+                        RichText::new("MeetMate")
                         .strong()
                         .size(if compact_title { 14.5 } else { 16.0 })
                         .color(TEXT_PRIMARY),
@@ -1322,7 +1427,7 @@ impl OverlayApp {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let mut left_edge = ui.max_rect().right();
 
-                let quit_resp = icon_button(ui, HeaderIcon::Close, "Quit Meeting Copilot");
+                let quit_resp = icon_button(ui, HeaderIcon::Close, "Quit MeetMate");
                 left_edge = left_edge.min(quit_resp.rect.left());
                 if quit_resp.clicked() {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1347,6 +1452,16 @@ impl OverlayApp {
                 if settings_resp.clicked() {
                     self.show_settings = !self.show_settings;
                     self.needs_affinity_recheck = true;
+                }
+
+                let export_resp = icon_button(
+                    ui,
+                    HeaderIcon::Export,
+                    "Export interview session (Q&As + transcript) to Markdown",
+                );
+                left_edge = left_edge.min(export_resp.rect.left());
+                if export_resp.clicked() {
+                    self.export_interview_session();
                 }
 
                 let clear_key = self.hotkey_label(HotkeyAction::Clear);
@@ -1463,31 +1578,31 @@ impl OverlayApp {
     }
 
     fn render_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let font_size = self.config.font_size;
-        let card_alpha = ((self.config.overlay_opacity.clamp(0.35, 0.96) * 0.92 + 0.08) * 235.0)
+        let answer_font_size = self.config.font_size.max(12.0);
+        let answer_line_height = answer_font_size * 1.5;
+        let transcript_font_size = (self.config.font_size - 3.0).max(11.0);
+        let answer_alpha = ((self.config.overlay_opacity.clamp(0.35, 0.96) * 0.92 + 0.08) * 244.0)
             .round() as u8;
-        let total_h = ui.available_height().max(120.0);
+        let transcript_alpha = ((self.config.overlay_opacity.clamp(0.35, 0.96) * 0.92 + 0.08)
+            * 220.0)
+            .round() as u8;
+
+        let total_h = ui.available_height().max(150.0);
         let item_y = ui.spacing().item_spacing.y;
         let spacing = (SECTION_SPACING - item_y).max(4.0);
-        let min_transcript_h = 74.0;
-        let answer_max_h = (total_h - min_transcript_h - spacing - item_y * 2.0)
-            .max((total_h * 0.68).max(96.0));
+        let avail_cards_h = (total_h - spacing - item_y * 2.0).max(120.0);
+        let (answer_h, transcript_h) = compute_overlay_card_heights(avail_cards_h);
         let current_answer = self.answer_history.get(self.active_answer_idx).cloned();
-        let answer_target_h = match &current_answer {
-            None => (font_size + 52.0).min(answer_max_h),
-            // Give Suggested Answer the majority of the overlay so full interview answers fit without scrolling.
-            Some(_) => answer_max_h,
-        };
 
-        // Suggested Answer Card (#1E293B with subtle #6366F1 accent border)
-        ui.allocate_ui(egui::vec2(ui.available_width(), answer_target_h), |ui| {
-            ui.set_max_height(answer_target_h);
+        // Suggested Answer Card: primary hero component (~70% at default size, absorbs resize growth).
+        ui.allocate_ui(egui::vec2(ui.available_width(), answer_h), |ui| {
+            ui.set_max_height(answer_h);
             ui.set_clip_rect(ui.max_rect());
             Frame::new()
-                .fill(with_alpha(ANSWER_CARD_BG, card_alpha))
+                .fill(with_alpha(ANSWER_CARD_BRIGHT_BG, answer_alpha))
                 .corner_radius(CornerRadius::same(CARD_RADIUS))
-                .stroke(Stroke::new(1.0, with_alpha(PRIMARY_ACCENT, 130)))
-                .inner_margin(Margin::same(CARD_PADDING))
+                .stroke(Stroke::new(1.2, with_alpha(PRIMARY_ACCENT, 195)))
+                .inner_margin(Margin::same(ANSWER_CARD_PADDING))
                 .show(ui, |ui| {
                     let avail = ui.available_size();
                     ui.set_min_size(avail);
@@ -1496,12 +1611,13 @@ impl OverlayApp {
                         .as_ref()
                         .is_some_and(|e| e.status == AnswerEntryStatus::Streaming);
 
+                    // Pinned heading, navigation, Copy, and Answer controls stay visible while scrolling.
                     ui.horizontal(|ui| {
                         paint_sparkle_icon(ui, BUTTON_HOVER);
                         ui.label(
                             RichText::new("Suggested Answer")
                                 .strong()
-                                .size(14.0)
+                                .size(15.0)
                                 .color(TEXT_PRIMARY),
                         );
                         if is_streaming || (!self.paused && self.is_listening()) {
@@ -1523,10 +1639,9 @@ impl OverlayApp {
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             let ans_key = self.hotkey_label(HotkeyAction::AnswerNow);
-                            if ui
-                                .small_button("Answer")
+                            if accent_button(ui, "Answer", true)
                                 .on_hover_text(format!("Answer latest 'Them' line now ({ans_key})"))
                                 .clicked()
                             {
@@ -1535,7 +1650,10 @@ impl OverlayApp {
 
                             let copy_key = self.hotkey_label(HotkeyAction::CopyAnswer);
                             if ui
-                                .add_enabled(current_answer.is_some(), egui::Button::new("Copy").small())
+                                .add_enabled(
+                                    current_answer.is_some(),
+                                    egui::Button::new("Copy").small(),
+                                )
                                 .on_hover_text(format!("Copy question & answer ({copy_key})"))
                                 .clicked()
                             {
@@ -1544,7 +1662,8 @@ impl OverlayApp {
 
                             if !self.answer_history.is_empty() {
                                 let next_key = self.hotkey_label(HotkeyAction::NextAnswer);
-                                let can_next = self.active_answer_idx + 1 < self.answer_history.len();
+                                let can_next =
+                                    self.active_answer_idx + 1 < self.answer_history.len();
                                 if ui
                                     .add_enabled(can_next, egui::Button::new(">").small())
                                     .on_hover_text(format!("Next answer ({next_key})"))
@@ -1559,7 +1678,7 @@ impl OverlayApp {
                                         self.active_answer_idx + 1,
                                         self.answer_history.len()
                                     ))
-                                    .size(11.0)
+                                    .size(11.5)
                                     .color(TEXT_MUTED),
                                 );
 
@@ -1575,114 +1694,206 @@ impl OverlayApp {
                             }
                         });
                     });
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
 
+                    let scroll_h = ui.available_height().max(24.0);
                     egui::ScrollArea::vertical()
                         .id_salt("answer_scroll")
+                        .max_height(scroll_h)
                         .auto_shrink([false, false])
-                        .show(ui, |ui| match &current_answer {
-                            None => {
-                                let active_key_empty = match self.config.answer_provider {
-                                    AnswerProvider::Google => self.gemini_api_key.trim().is_empty(),
-                                    AnswerProvider::Groq => self.groq_api_key.trim().is_empty(),
-                                };
-                                let hint = if self.paused {
-                                    "Paused — resume to listen for questions."
-                                } else if active_key_empty {
-                                    match self.config.answer_provider {
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            match &current_answer {
+                                None => {
+                                    let active_key_empty = match self.config.answer_provider {
                                         AnswerProvider::Google => {
-                                            "Add your Gemini API key in Settings for live answers."
+                                            self.gemini_api_key.trim().is_empty()
                                         }
-                                        AnswerProvider::Groq => {
-                                            "Add your Groq API key in Settings for live answers."
-                                        }
-                                    }
-                                } else {
-                                    "Listening for questions..."
-                                };
-                                ui.label(RichText::new(hint).size(font_size).color(TEXT_MUTED));
-                            }
-                            Some(entry) => {
-                                // Show compact question + model latency line at top
-                                let q_short = truncate_label(&entry.question, 130);
-                                let q_resp = ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("Q: {q_short}"))
-                                            .strong()
-                                            .size((font_size - 1.0).max(11.0))
-                                            .color(Color32::from_rgb(0x93, 0xC5, 0xFD)),
-                                    )
-                                    .wrap(),
-                                );
-                                if q_short.len() < entry.question.len() {
-                                    q_resp.on_hover_text(&entry.question);
-                                }
-
-                                if let Some(model) = &entry.model {
-                                    let meta = match entry.first_word_ms {
-                                        Some(ms) => format!("{model} • {ms} ms first word"),
-                                        None => model.clone(),
+                                        AnswerProvider::Groq => self.groq_api_key.trim().is_empty(),
                                     };
-                                    ui.label(
-                                        RichText::new(meta)
-                                            .size(10.5)
-                                            .color(TEXT_MUTED),
+                                    let hint = if self.paused {
+                                        "Paused — resume to listen for questions."
+                                    } else if active_key_empty {
+                                        match self.config.answer_provider {
+                                            AnswerProvider::Google => {
+                                                "Add your Gemini API key in Settings for live answers."
+                                            }
+                                            AnswerProvider::Groq => {
+                                                "Add your Groq API key in Settings for live answers."
+                                            }
+                                        }
+                                    } else {
+                                        "Listening for questions..."
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(hint)
+                                                .size(answer_font_size)
+                                                .line_height(Some(answer_line_height))
+                                                .color(TEXT_MUTED),
+                                        )
+                                        .wrap(),
                                     );
                                 }
-                                ui.add_space(3.0);
+                                Some(entry) => {
+                                    let q_short = truncate_label(&entry.question, 140);
+                                    let q_resp = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("Q: {q_short}"))
+                                                .strong()
+                                                .size(13.5)
+                                                .line_height(Some(19.0))
+                                                .color(Color32::from_rgb(0x93, 0xC5, 0xFD)),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if q_short.len() < entry.question.len() {
+                                        q_resp.on_hover_text(&entry.question);
+                                    }
 
-                                match &entry.status {
-                                    AnswerEntryStatus::Failed(err) => {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(err)
-                                                    .size(font_size - 0.5)
-                                                    .color(ERROR_RED),
-                                            )
-                                            .wrap(),
-                                        );
-                                    }
-                                    AnswerEntryStatus::Streaming
-                                        if entry.summary.is_none() && entry.bullets.is_empty() =>
-                                    {
+                                    if let Some(model) = &entry.model {
+                                        let meta = match entry.first_word_ms {
+                                            Some(ms) => format!("{model} • {ms} ms first word"),
+                                            None => model.clone(),
+                                        };
                                         ui.label(
-                                            RichText::new("Streaming interview answer...")
-                                                .italics()
-                                                .size(font_size)
-                                                .color(TEXT_MUTED),
+                                            RichText::new(meta).size(11.5).color(TEXT_MUTED),
                                         );
                                     }
-                                    _ => {
-                                        if let Some(summary) = &entry.summary {
+                                    ui.add_space(6.0);
+
+                                    match &entry.status {
+                                        AnswerEntryStatus::Failed(err) => {
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(summary)
-                                                        .size(font_size)
-                                                        .color(TEXT_PRIMARY),
+                                                    RichText::new(err)
+                                                        .size(answer_font_size)
+                                                        .line_height(Some(answer_line_height))
+                                                        .color(ERROR_RED),
                                                 )
                                                 .wrap(),
                                             );
-                                            if !entry.bullets.is_empty() {
-                                                ui.add_space(4.0);
-                                            }
                                         }
-                                        for bullet in entry.bullets.iter().take(4) {
-                                            ui.horizontal_top(|ui| {
-                                                ui.label(
-                                                    RichText::new("•")
-                                                        .strong()
-                                                        .size(font_size)
-                                                        .color(THEM_SPEAKER),
-                                                );
+                                        AnswerEntryStatus::Streaming
+                                            if entry.summary.is_none()
+                                                && entry.code_blocks.is_empty()
+                                                && entry.bullets.is_empty() =>
+                                        {
+                                            ui.label(
+                                                RichText::new("Streaming interview answer...")
+                                                    .italics()
+                                                    .size(answer_font_size)
+                                                    .line_height(Some(answer_line_height))
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        }
+                                        _ => {
+                                            if let Some(summary) = &entry.summary {
                                                 ui.add(
                                                     egui::Label::new(
-                                                        RichText::new(bullet)
-                                                            .size(font_size)
+                                                        RichText::new(summary)
+                                                            .size(answer_font_size)
+                                                            .line_height(Some(answer_line_height))
                                                             .color(TEXT_PRIMARY),
                                                     )
                                                     .wrap(),
                                                 );
-                                            });
+                                                if !entry.code_blocks.is_empty()
+                                                    || !entry.bullets.is_empty()
+                                                {
+                                                    ui.add_space(8.0);
+                                                }
+                                            }
+                                            for (cb_idx, block) in
+                                                entry.code_blocks.iter().enumerate()
+                                            {
+                                                Frame::new()
+                                                    .fill(Color32::from_rgb(0x0B, 0x10, 0x1B))
+                                                    .corner_radius(CornerRadius::same(10))
+                                                    .stroke(Stroke::new(
+                                                        1.0,
+                                                        with_alpha(PRIMARY_ACCENT, 130),
+                                                    ))
+                                                    .inner_margin(Margin::same(10))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(ui.available_width());
+                                                        ui.horizontal(|ui| {
+                                                            let lang_label =
+                                                                if block.language.is_empty() {
+                                                                    "code"
+                                                                } else {
+                                                                    block.language.as_str()
+                                                                };
+                                                            ui.label(
+                                                                RichText::new(lang_label)
+                                                                    .strong()
+                                                                    .size(11.0)
+                                                                    .color(BUTTON_HOVER),
+                                                            );
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    if ui
+                                                                        .small_button("Copy Code")
+                                                                        .clicked()
+                                                                    {
+                                                                        ctx.copy_text(
+                                                                            block.code.clone(),
+                                                                        );
+                                                                        self.transient_notice =
+                                                                            Some(
+                                                                                "Copied code to clipboard"
+                                                                                    .to_string(),
+                                                                            );
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+                                                        ui.add_space(4.0);
+                                                        egui::ScrollArea::horizontal()
+                                                            .id_salt((
+                                                                "ans_code",
+                                                                entry.request_id,
+                                                                cb_idx,
+                                                            ))
+                                                            .show(ui, |ui| {
+                                                                ui.label(
+                                                                    RichText::new(&block.code)
+                                                                        .monospace()
+                                                                        .size(13.5)
+                                                                        .line_height(Some(19.0))
+                                                                        .color(Color32::from_rgb(
+                                                                            0xE2, 0xE8, 0xF0,
+                                                                        )),
+                                                                );
+                                                            });
+                                                    });
+                                                ui.add_space(6.0);
+                                            }
+                                            for bullet in entry.bullets.iter().take(4) {
+                                                ui.horizontal_top(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                                    paint_check_icon(
+                                                        ui,
+                                                        answer_line_height,
+                                                        BUTTON_HOVER,
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(bullet)
+                                                                .size(answer_font_size)
+                                                                .line_height(Some(
+                                                                    answer_line_height,
+                                                                ))
+                                                                .color(TEXT_PRIMARY),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
+                                                ui.add_space(4.0);
+                                            }
                                         }
                                     }
                                 }
@@ -1693,43 +1904,67 @@ impl OverlayApp {
 
         ui.add_space(spacing);
 
-        // Live Transcript Card (#0F172A with #334155 border) fills the exact remaining height.
-        let transcript_h = (ui.available_height() - 2.0).max(48.0);
+        // Live Transcript Card: darker, quieter, compact reference (~30% / ~100px max at default size).
         ui.allocate_ui(egui::vec2(ui.available_width(), transcript_h), |ui| {
             ui.set_max_height(transcript_h);
             ui.set_clip_rect(ui.max_rect());
             Frame::new()
-                .fill(with_alpha(TRANSCRIPT_CARD_BG, card_alpha))
+                .fill(with_alpha(TRANSCRIPT_CARD_QUIET_BG, transcript_alpha))
                 .corner_radius(CornerRadius::same(CARD_RADIUS))
-                .stroke(Stroke::new(1.0, CARD_BORDER))
-                .inner_margin(Margin::same(CARD_PADDING))
+                .stroke(Stroke::new(1.0, with_alpha(CARD_BORDER, 150)))
+                .inner_margin(Margin::same(TRANSCRIPT_CARD_PADDING))
                 .show(ui, |ui| {
                     let avail = ui.available_size();
                     ui.set_min_size(avail);
                     ui.set_max_height(avail.y);
-                    ui.label(
-                        RichText::new("Transcript")
-                            .strong()
-                            .size(14.0)
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.add_space(4.0);
 
+                    ui.horizontal(|ui| {
+                        paint_chat_icon(ui, Color32::from_rgb(0x94, 0xA3, 0xB8));
+                        ui.label(
+                            RichText::new("Transcript")
+                                .strong()
+                                .size(13.0)
+                                .color(Color32::from_rgb(0xCB, 0xD5, 0xE1)),
+                        );
+                        if !self.paused && self.is_listening() {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    status_pill(
+                                        ui,
+                                        "Live",
+                                        LISTENING_GREEN,
+                                        with_alpha(LISTENING_GREEN, 28),
+                                        Color32::from_rgb(0xBB, 0xF7, 0xD0),
+                                    );
+                                },
+                            );
+                        }
+                    });
+                    ui.add_space(3.0);
+
+                    let scroll_h = ui.available_height().max(20.0);
                     egui::ScrollArea::vertical()
                         .id_salt("transcript_scroll")
+                        .max_height(scroll_h)
                         .auto_shrink([false, false])
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             if self.transcript_store.items().is_empty() {
                                 let empty_hint = if self.gemini_api_key.is_empty() {
                                     "Add your Gemini API key in Settings to start live transcription."
                                 } else {
                                     "Live transcript will appear here."
                                 };
-                                ui.label(
-                                    RichText::new(empty_hint)
-                                        .size(font_size)
-                                        .color(TEXT_MUTED),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(empty_hint)
+                                            .size(transcript_font_size)
+                                            .line_height(Some(transcript_font_size * 1.35))
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .wrap(),
                                 );
                             } else {
                                 let items: Vec<_> = self.transcript_store.items().iter().cloned().collect();
@@ -1805,13 +2040,15 @@ impl OverlayApp {
                                                 });
                                         }
 
-                                        let mut text = RichText::new(&item.text).size(font_size);
+                                        let mut text = RichText::new(&item.text)
+                                            .size(transcript_font_size)
+                                            .line_height(Some(transcript_font_size * 1.35));
                                         if item.is_final {
                                             text = text.color(TEXT_PRIMARY);
                                         } else {
                                             text = text.italics().color(TEXT_MUTED);
                                         }
-                                        ui.label(text);
+                                        ui.add(egui::Label::new(text).wrap());
                                     });
 
                                     if editing_id == Some(item.id) && item.speaker == Speaker::Them {
@@ -2362,7 +2599,7 @@ impl OverlayApp {
                                             .clicked()
                                         {
                                             popup_ctx.copy_text(
-                                                "Summarize my attached PDF/resume into concise bullet points covering my role, skills, key projects, metrics, and background so I can paste it into my Meeting Copilot context notes.".to_string(),
+                                                "Summarize my attached PDF/resume into concise bullet points covering my role, skills, key projects, metrics, and background so I can paste it into my MeetMate context notes.".to_string(),
                                             );
                                         }
                                     });
@@ -2375,7 +2612,7 @@ impl OverlayApp {
                                     ui.add_space(6.0);
 
                                     ui.horizontal_wrapped(|ui| {
-                                        if accent_button(ui, "Save & Apply Keys", true).clicked() {
+                                        if accent_button(ui, "Save & Apply", true).clicked() {
                                             state.apply_ai_requested = true;
                                             need_root_repaint = true;
                                         }
@@ -2807,15 +3044,38 @@ impl OverlayApp {
                                             }
 
                                             ui.add_space(6.0);
-                                            if ui
-                                                .small_button("End Meeting / Delete Voice Embeddings")
-                                                .on_hover_text(
-                                                    "Clear transcript and delete all in-memory voice embeddings",
-                                                )
-                                                .clicked()
-                                            {
-                                                state.reset_speakers_requested = true;
-                                                need_root_repaint = true;
+                                            ui.horizontal_wrapped(|ui| {
+                                                if accent_button(ui, "Export Session (.md)", true)
+                                                    .on_hover_text(
+                                                        "Save questions, answers, code blocks & speaker transcript to Documents\\MeetMate Exports",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    state.export_session_requested = true;
+                                                    need_root_repaint = true;
+                                                }
+                                                if ui
+                                                    .small_button("End Meeting / Delete Voice Embeddings")
+                                                    .on_hover_text(
+                                                        "Clear transcript and delete all in-memory voice embeddings",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    state.reset_speakers_requested = true;
+                                                    need_root_repaint = true;
+                                                }
+                                            });
+                                            if let Some(export_path) = &state.last_export_path {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "Exported: {export_path}"
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(LISTENING_GREEN),
+                                                    )
+                                                    .wrap(),
+                                                );
                                             }
                                         });
                                     }
@@ -3193,4 +3453,207 @@ fn spawn_one_click_install(
         }
         repaint();
     });
+}
+
+/// Allocate ~70% to Suggested Answer and ~30% (capped around 100 px at default size) to Transcript,
+/// directing additional resize height primarily to Suggested Answer.
+pub fn compute_overlay_card_heights(avail_cards_h: f32) -> (f32, f32) {
+    const DEFAULT_CARDS_H: f32 = 336.0;
+    const DEFAULT_TRANSCRIPT_CAP: f32 = 100.0;
+
+    if avail_cards_h <= DEFAULT_CARDS_H {
+        let min_t = 58.0f32.min(avail_cards_h * 0.30);
+        let transcript_h = (avail_cards_h * 0.30).clamp(min_t, DEFAULT_TRANSCRIPT_CAP);
+        let answer_h = (avail_cards_h - transcript_h).max(48.0);
+        (answer_h, transcript_h)
+    } else {
+        let extra = avail_cards_h - DEFAULT_CARDS_H;
+        let transcript_h = (DEFAULT_TRANSCRIPT_CAP + extra * 0.12).min(140.0);
+        let answer_h = (avail_cards_h - transcript_h).max(48.0);
+        (answer_h, transcript_h)
+    }
+}
+
+#[cfg(windows)]
+fn format_local_timestamp() -> String {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    let st = unsafe { GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02}_{:02}{:02}{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
+}
+
+#[cfg(not(windows))]
+fn format_local_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    secs.to_string()
+}
+
+fn export_output_dir() -> std::path::PathBuf {
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()) {
+        return std::path::PathBuf::from(profile)
+            .join("Documents")
+            .join("MeetMate Exports");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+        return std::path::PathBuf::from(home)
+            .join("Documents")
+            .join("MeetMate Exports");
+    }
+    std::path::PathBuf::from("exports")
+}
+
+fn format_session_markdown(
+    timestamp: &str,
+    config: &AppConfig,
+    transcript_store: &TranscriptStore,
+    items: &[crate::brain::transcript::TranscriptItem],
+    answers: &[AnswerEntry],
+) -> String {
+    let mut out = String::new();
+    out.push_str("# MeetMate Interview Session\n\n");
+    out.push_str(&format!("- **Exported:** `{timestamp}`\n"));
+    out.push_str(&format!("- **Answer Provider:** `{}`\n", config.answer_provider.label()));
+    out.push_str(&format!(
+        "- **Stats:** {} Q&As, {} transcript lines ({} mic-echo lines filtered)\n\n",
+        answers.len(),
+        items.len(),
+        transcript_store.echo_suppressed_count
+    ));
+
+    if !config.context_notes.trim().is_empty() {
+        out.push_str("## Context Notes\n\n");
+        out.push_str(config.context_notes.trim());
+        out.push_str("\n\n");
+    }
+
+    out.push_str("## Questions & Suggested Answers\n\n");
+    if answers.is_empty() {
+        out.push_str("_No answers generated in this session._\n\n");
+    } else {
+        for (idx, entry) in answers.iter().enumerate() {
+            out.push_str(&format!("### Q{}: {}\n", idx + 1, entry.question.trim()));
+            if let Some(model) = &entry.model {
+                match entry.first_word_ms {
+                    Some(ms) => out.push_str(&format!("_Model: `{model}` • {ms} ms first word_\n\n")),
+                    None => out.push_str(&format!("_Model: `{model}`_\n\n")),
+                }
+            }
+            if let AnswerEntryStatus::Failed(err) = &entry.status {
+                out.push_str(&format!("**Error:** {err}\n\n"));
+                continue;
+            }
+            if let Some(summary) = &entry.summary {
+                out.push_str(summary);
+                out.push_str("\n\n");
+            }
+            for block in &entry.code_blocks {
+                out.push_str(&format!("```{}\n{}\n```\n\n", block.language, block.code));
+            }
+            for b in &entry.bullets {
+                out.push_str(&format!("- {b}\n"));
+            }
+            out.push('\n');
+        }
+    }
+
+    out.push_str("## Transcript\n\n");
+    if items.is_empty() {
+        out.push_str("_No transcript lines recorded._\n");
+    } else {
+        for item in items {
+            let tag = match item.speaker {
+                Speaker::Me => "Me".to_string(),
+                Speaker::Them => transcript_store.format_them_badge(item),
+            };
+            let suffix = if item.is_final { "" } else { " _(interim)_" };
+            out.push_str(&format!("- **{tag}**: {}{suffix}\n", item.text));
+        }
+    }
+    out
+}
+
+fn write_session_export(markdown: &str, timestamp: &str) -> Result<std::path::PathBuf, String> {
+    let dir = export_output_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed creating MeetMate Exports folder: {e}"))?;
+    let path = dir.join(format!("MeetMate_Session_{timestamp}.md"));
+    std::fs::write(&path, markdown).map_err(|e| format!("Failed writing session export: {e}"))?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allocates_70_30_split_and_gives_resize_space_primarily_to_answer() {
+        let (ans_def, tr_def) = compute_overlay_card_heights(334.0);
+        assert!(tr_def <= 100.5);
+        assert!((ans_def / 334.0 - 0.70).abs() < 0.02);
+        assert!((tr_def / 334.0 - 0.30).abs() < 0.02);
+
+        let (ans_tall, tr_tall) = compute_overlay_card_heights(534.0);
+        let ans_gain = ans_tall - ans_def;
+        let tr_gain = tr_tall - tr_def;
+        assert!(ans_gain > tr_gain * 5.0);
+        assert!((ans_tall + tr_tall - 534.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn formats_interview_session_markdown_with_speakers_and_code() {
+        let mut store = TranscriptStore::new();
+        let (t1, _) = store
+            .apply_final(
+                Speaker::Them,
+                "Write a binary search function.".to_string(),
+                Instant::now(),
+            )
+            .unwrap();
+        store.apply_speaker_label(
+            t1,
+            ThemSpeakerLabel::Identified {
+                speaker_id: 1,
+                confidence: 0.9,
+            },
+        );
+        store.rename_speaker(1, "Interviewer");
+        let _ = store.apply_final(
+            Speaker::Me,
+            "Sure, I will iterate with low and high pointers.".to_string(),
+            Instant::now(),
+        );
+
+        let answers = vec![AnswerEntry {
+            request_id: 1,
+            question: "Write a binary search function.".to_string(),
+            raw_text: String::new(),
+            summary: Some("Binary search runs in O(log n) time.".to_string()),
+            code_blocks: vec![CodeBlock {
+                language: "python".to_string(),
+                code: "def bs(a, x):\n    return -1".to_string(),
+            }],
+            bullets: vec!["Check mid overflow safely.".to_string()],
+            model: Some("gemini-3.5-flash-lite".to_string()),
+            first_word_ms: Some(420),
+            status: AnswerEntryStatus::Completed,
+        }];
+
+        let items: Vec<_> = store.items().iter().cloned().collect();
+        let md = format_session_markdown(
+            "2026-12-24_205500",
+            &AppConfig::default(),
+            &store,
+            &items,
+            &answers,
+        );
+        assert!(md.contains("# MeetMate Interview Session"));
+        assert!(md.contains("```python\ndef bs(a, x):"));
+        assert!(md.contains("- **Interviewer**: Write a binary search function."));
+        assert!(md.contains("- **Me**: Sure, I will iterate with low and high pointers."));
+    }
 }

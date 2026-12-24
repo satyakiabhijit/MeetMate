@@ -101,7 +101,7 @@ jobs:
           path: |
             installer/Output/MeetMate-Setup-*.exe
             installer/Output/SHA256SUMS.txt
-            target/release/meeting-copilot.exe
+            target/release/MeetMate.exe
 
       - name: Publish GitHub Release
         if: github.ref_type == 'tag' || inputs.release_tag != ''
@@ -113,4 +113,4 @@ jobs:
           files: |
             installer/Output/MeetMate-Setup-*.exe
             installer/Output/SHA256SUMS.txt
-            target/release/meeting-copilot.exe
+            target/release/MeetMate.exe

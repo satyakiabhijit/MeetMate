@@ -20,18 +20,18 @@ fn main() -> eframe::Result<()> {
 
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .thread_name("copilot-tokio")
+        .thread_name("meetmate-tokio")
         .build()
         .expect("Failed to initialize Tokio runtime");
 
     let tokio_handle = tokio_rt.handle().clone();
-    let config = AppConfig::default();
+    let config = AppConfig::load();
     let (hotkey_tx, hotkey_rx) = mpsc::channel::<HotkeyAction>(32);
 
     let native_options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
-            .with_title("Meeting Copilot")
+            .with_title("MeetMate")
             .with_inner_size([config.default_width, config.default_height])
             .with_min_inner_size([360.0, 240.0])
             .with_decorations(false)
@@ -42,7 +42,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "Meeting Copilot",
+        "MeetMate",
         native_options,
         Box::new(move |cc| {
             Ok(Box::new(OverlayApp::new(

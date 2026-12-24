@@ -61,7 +61,7 @@ pub enum SpeakerEvent {
     },
 }
 
-/// Locate the ONNX speaker embedding model in `./models/`, `<exe_dir>/models/`, or `%LOCALAPPDATA%/MeetingCopilot/models/`.
+/// Locate the ONNX speaker embedding model in `./models/`, `<exe_dir>/models/`, or `%LOCALAPPDATA%/MeetMate/models/`.
 pub fn find_speaker_model_path() -> Option<PathBuf> {
     let mut candidates = vec![PathBuf::from("models").join(DEFAULT_SPEAKER_MODEL_FILENAME)];
     if let Ok(exe) = std::env::current_exe()
@@ -70,6 +70,12 @@ pub fn find_speaker_model_path() -> Option<PathBuf> {
         candidates.push(dir.join("models").join(DEFAULT_SPEAKER_MODEL_FILENAME));
     }
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        candidates.push(
+            PathBuf::from(&local_app_data)
+                .join("MeetMate")
+                .join("models")
+                .join(DEFAULT_SPEAKER_MODEL_FILENAME),
+        );
         candidates.push(
             PathBuf::from(local_app_data)
                 .join("MeetingCopilot")
