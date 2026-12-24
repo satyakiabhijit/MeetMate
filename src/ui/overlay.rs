@@ -122,6 +122,7 @@ struct SettingsBridge {
     reset_speakers_requested: bool,
     echo_suppressed_count: usize,
     export_session_requested: bool,
+    export_picking: bool,
     last_export_path: Option<String>,
     update_status: UpdateStatus,
     check_update_requested: bool,
@@ -159,6 +160,9 @@ pub struct OverlayApp {
     update_tx: mpsc::Sender<UpdateStatus>,
     update_rx: mpsc::Receiver<UpdateStatus>,
     update_status: UpdateStatus,
+    export_tx: mpsc::Sender<Result<Option<std::path::PathBuf>, String>>,
+    export_rx: mpsc::Receiver<Result<Option<std::path::PathBuf>, String>>,
+    export_dialog_open: bool,
     active_them_start_sample: Option<u64>,
     editing_turn_id: Option<u64>,
     inline_rename_draft: String,
@@ -292,6 +296,7 @@ impl OverlayApp {
 
         let initial_speaker_engine = SpeakerEngineState::InitError("Initializing...".to_string());
         let (update_tx, update_rx) = mpsc::channel::<UpdateStatus>(16);
+        let (export_tx, export_rx) = mpsc::channel::<Result<Option<std::path::PathBuf>, String>>(4);
         let initial_update_status = UpdateStatus::Idle;
         spawn_update_check(
             &tokio_handle,
@@ -352,6 +357,7 @@ impl OverlayApp {
             reset_speakers_requested: false,
             echo_suppressed_count: 0,
             export_session_requested: false,
+            export_picking: false,
             last_export_path: None,
             update_status: initial_update_status.clone(),
             check_update_requested: false,
@@ -391,6 +397,9 @@ impl OverlayApp {
             update_tx,
             update_rx,
             update_status: initial_update_status,
+            export_tx,
+            export_rx,
+            export_dialog_open: false,
             active_them_start_sample: None,
             editing_turn_id: None,
             inline_rename_draft: String::new(),
@@ -907,7 +916,10 @@ impl OverlayApp {
         tracing::info!("Cleared overlay content, cancelled answers, and deleted voice embeddings");
     }
 
-    fn export_interview_session(&mut self) {
+    fn export_interview_session(&mut self, ctx: &egui::Context) {
+        if self.export_dialog_open {
+            return;
+        }
         let items: Vec<_> = self.transcript_store.items().iter().cloned().collect();
         if items.is_empty() && self.answer_history.is_empty() {
             self.transient_notice = Some("Nothing to export yet".to_string());
@@ -921,25 +933,77 @@ impl OverlayApp {
             &items,
             &self.answer_history,
         );
-        match write_session_export(&md, &timestamp) {
-            Ok(path) => {
-                let saved_path = path.display().to_string();
-                let fname = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("session.md")
-                    .to_string();
-                self.last_export_path = Some(saved_path.clone());
-                self.transient_notice = Some(format!("Exported session: {fname}"));
-                tracing::info!(path = %saved_path, "Exported interview session Markdown");
+        let default_dir = self
+            .config
+            .export_dir
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(export_output_dir);
+        let default_name = format!("MeetMate_Session_{timestamp}.md");
+
+        self.export_dialog_open = true;
+        if let Ok(mut bridge) = self.settings_bridge.lock() {
+            bridge.export_picking = true;
+        }
+        // Temporarily lower AlwaysOnTop so the native Windows Save As dialog opens in front.
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
+        self.transient_notice = Some("Choose where to save session export...".to_string());
+
+        let tx = self.export_tx.clone();
+        let repaint = Arc::clone(&self.repaint_cb);
+        std::thread::Builder::new()
+            .name("meetmate-export-dialog".to_string())
+            .spawn(move || {
+                let res = match platform::file_dialog::pick_export_markdown_path(
+                    &default_dir,
+                    &default_name,
+                ) {
+                    Ok(Some(chosen)) => write_session_export_to_path(&md, &chosen).map(Some),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                };
+                let _ = tx.try_send(res);
+                repaint();
+            })
+            .ok();
+    }
+
+    fn process_export_events(&mut self, ctx: &egui::Context) {
+        while let Ok(res) = self.export_rx.try_recv() {
+            self.export_dialog_open = false;
+            if let Ok(mut bridge) = self.settings_bridge.lock() {
+                bridge.export_picking = false;
             }
-            Err(err) => {
-                self.transient_notice = Some(err);
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+
+            match res {
+                Ok(Some(path)) => {
+                    if let Some(parent) = path.parent() {
+                        self.config.export_dir = Some(parent.display().to_string());
+                        self.config_dirty = true;
+                    }
+                    let saved_path = path.display().to_string();
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("session.md")
+                        .to_string();
+                    self.last_export_path = Some(saved_path.clone());
+                    self.transient_notice = Some(format!("Exported session: {fname}"));
+                    tracing::info!(path = %saved_path, "Exported interview session Markdown");
+                }
+                Ok(None) => {
+                    self.transient_notice = Some("Export cancelled".to_string());
+                }
+                Err(err) => {
+                    self.transient_notice = Some(err);
+                }
             }
         }
     }
 
-    fn sync_settings_bridge(&mut self) {
+    fn sync_settings_bridge(&mut self, ctx: &egui::Context) {
         let mut pending_sample_q: Option<String> = None;
         let mut pending_export = false;
         let mut flush_config_now = false;
@@ -1234,7 +1298,7 @@ impl OverlayApp {
         }
 
         if pending_export {
-            self.export_interview_session();
+            self.export_interview_session(ctx);
             if let Ok(mut bridge) = self.settings_bridge.lock() {
                 bridge.last_export_path = self.last_export_path.clone();
             }
@@ -1288,8 +1352,9 @@ impl eframe::App for OverlayApp {
         self.process_stt_events(ctx);
         self.process_speaker_events();
         self.process_update_events(ctx);
+        self.process_export_events(ctx);
         self.process_answer_events();
-        self.sync_settings_bridge();
+        self.sync_settings_bridge(ctx);
 
         if self.needs_affinity_recheck
             || self.last_affinity_check.elapsed() >= AFFINITY_RECHECK_INTERVAL
@@ -1492,7 +1557,7 @@ impl OverlayApp {
                 );
                 left_edge = left_edge.min(export_resp.rect.left());
                 if export_resp.clicked() {
-                    self.export_interview_session();
+                    self.export_interview_session(ctx);
                 }
 
                 let clear_key = self.hotkey_label(HotkeyAction::Clear);
@@ -2219,6 +2284,12 @@ impl OverlayApp {
         let bridge = Arc::clone(&self.settings_bridge);
         let root_ctx = ctx.clone();
 
+        let settings_level = if self.export_dialog_open {
+            WindowLevel::Normal
+        } else {
+            WindowLevel::AlwaysOnTop
+        };
+
         ctx.show_viewport_deferred(
             ViewportId::from_hash_of("copilot_settings_window"),
             egui::ViewportBuilder::default()
@@ -2228,7 +2299,7 @@ impl OverlayApp {
                 .with_decorations(false)
                 .with_transparent(true)
                 .with_taskbar(self.settings_viewport_taskbar)
-                .with_window_level(WindowLevel::AlwaysOnTop),
+                .with_window_level(settings_level),
             move |ui, _class| {
                 let popup_ctx = ui.ctx().clone();
                 configure_glass_visuals(&popup_ctx);
@@ -3208,11 +3279,20 @@ impl OverlayApp {
 
                                             ui.add_space(6.0);
                                             ui.horizontal_wrapped(|ui| {
-                                                if accent_button(ui, "Export Session (.md)", true)
-                                                    .on_hover_text(
-                                                        "Save questions, answers, code blocks & speaker transcript to Documents\\MeetMate Exports",
-                                                    )
-                                                    .clicked()
+                                                let export_lbl = if state.export_picking {
+                                                    "Choose Save Location..."
+                                                } else {
+                                                    "Export Session (.md)"
+                                                };
+                                                if accent_button(
+                                                    ui,
+                                                    export_lbl,
+                                                    !state.export_picking,
+                                                )
+                                                .on_hover_text(
+                                                    "Choose where to save questions, answers, code blocks & speaker transcript (.md)",
+                                                )
+                                                .clicked()
                                                 {
                                                     state.export_session_requested = true;
                                                     need_root_repaint = true;
@@ -3229,16 +3309,23 @@ impl OverlayApp {
                                                 }
                                             });
                                             if let Some(export_path) = &state.last_export_path {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(format!(
-                                                            "Exported: {export_path}"
-                                                        ))
-                                                        .size(11.0)
-                                                        .color(LISTENING_GREEN),
-                                                    )
-                                                    .wrap(),
-                                                );
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!(
+                                                                "Exported: {export_path}"
+                                                            ))
+                                                            .size(11.0)
+                                                            .color(LISTENING_GREEN),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    if ui.small_button("Open Folder").clicked() {
+                                                        platform::file_dialog::reveal_in_explorer(
+                                                            export_path,
+                                                        );
+                                                    }
+                                                });
                                             }
                                         });
                                     }
@@ -3792,13 +3879,18 @@ fn format_session_markdown(
     out
 }
 
-fn write_session_export(markdown: &str, timestamp: &str) -> Result<std::path::PathBuf, String> {
-    let dir = export_output_dir();
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("Failed creating MeetMate Exports folder: {e}"))?;
-    let path = dir.join(format!("MeetMate_Session_{timestamp}.md"));
-    std::fs::write(&path, markdown).map_err(|e| format!("Failed writing session export: {e}"))?;
-    Ok(path)
+fn write_session_export_to_path(
+    markdown: &str,
+    path: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating export folder: {e}"))?;
+    }
+    std::fs::write(path, markdown).map_err(|e| format!("Failed writing session export: {e}"))?;
+    Ok(path.to_path_buf())
 }
 
 #[cfg(test)]

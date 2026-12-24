@@ -100,6 +100,7 @@ pub struct AppConfig {
     pub require_headphones: bool,
     pub headphones_override_confirmed: bool,
     pub show_in_taskbar: bool,
+    pub export_dir: Option<String>,
     pub hotkeys: Vec<HotkeyBinding>,
 }
 
@@ -122,6 +123,7 @@ impl Default for AppConfig {
             require_headphones: true,
             headphones_override_confirmed: false,
             show_in_taskbar: false,
+            export_dir: None,
             hotkeys: vec![
                 HotkeyBinding {
                     action: HotkeyAction::ToggleVisibility,

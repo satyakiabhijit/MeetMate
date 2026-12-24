@@ -1,5 +1,6 @@
 pub mod capture_guard;
 pub mod credentials;
+pub mod file_dialog;
 pub mod hotkeys;
 pub mod updater;
 
