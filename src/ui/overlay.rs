@@ -1657,12 +1657,15 @@ impl OverlayApp {
         bar_ui.set_clip_rect(inner_rect);
 
         let width = inner_rect.width();
-        let show_screenshot_label = width >= 610.0;
+        let show_screenshot_label = width >= 620.0;
+        let show_move_btn = width >= 500.0;
+        let show_expand_btn = width >= 440.0;
+        let show_minimize_btn = width >= 395.0;
         let compact_title = width < 480.0;
         let mut more_anchor_rect: Option<Rect> = None;
 
         let header_resp = bar_ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = CONTROL_SPACING;
+            ui.spacing_mut().item_spacing.x = if width < 430.0 { 5.0 } else { CONTROL_SPACING };
             paint_brand_icon(ui);
             if !compact_title {
                 ui.label(
@@ -1675,14 +1678,14 @@ impl OverlayApp {
 
             let (pill_label, dot_col, pill_fill, pill_txt) = if !self.exclude_from_capture {
                 (
-                    "Visible",
+                    if width < 385.0 { "Vis" } else { "Visible" },
                     ERROR_RED,
                     with_alpha(ERROR_RED, 45),
                     Color32::WHITE,
                 )
             } else if !self.capture_status.all_protected {
                 (
-                    "Unprotected",
+                    if width < 385.0 { "Risk" } else { "Unprotected" },
                     ERROR_RED,
                     with_alpha(ERROR_RED, 45),
                     Color32::WHITE,
@@ -1696,7 +1699,7 @@ impl OverlayApp {
                 )
             } else if self.is_listening() {
                 (
-                    "Listening",
+                    if width < 385.0 { "Live" } else { "Listening" },
                     LISTENING_GREEN,
                     with_alpha(LISTENING_GREEN, 32),
                     Color32::from_rgb(0xBB, 0xF7, 0xD0),
@@ -1723,11 +1726,13 @@ impl OverlayApp {
                 self.set_paused(!self.paused);
             }
 
-            let sep_rect = ui.allocate_exact_size(egui::vec2(1.0, 20.0), Sense::hover()).0;
-            ui.painter().line_segment(
-                [sep_rect.center_top(), sep_rect.center_bottom()],
-                Stroke::new(1.0, CARD_BORDER),
-            );
+            if width >= 430.0 {
+                let sep_rect = ui.allocate_exact_size(egui::vec2(1.0, 20.0), Sense::hover()).0;
+                ui.painter().line_segment(
+                    [sep_rect.center_top(), sep_rect.center_bottom()],
+                    Stroke::new(1.0, CARD_BORDER),
+                );
+            }
 
             let ans_key = self.hotkey_label(HotkeyAction::AnswerNow);
             let ans_resp = answer_gradient_button(
@@ -1760,7 +1765,7 @@ impl OverlayApp {
 
             let right_start = ui
                 .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = if width < 430.0 { 4.0 } else { 6.0 };
                     let mut right_start = ui.max_rect().right();
 
                     let close_resp = icon_button(
@@ -1773,17 +1778,19 @@ impl OverlayApp {
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                     }
 
-                    let hide_key = self.hotkey_label(HotkeyAction::ToggleVisibility);
-                    let min_resp = icon_button(
-                        ui,
-                        HeaderIcon::Minimize,
-                        &format!("Minimize / Hide overlay ({hide_key})"),
-                    );
-                    right_start = right_start.min(min_resp.rect.left());
-                    if min_resp.clicked() {
-                        self.visible = false;
-                        self.show_settings = false;
-                        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                    if show_minimize_btn {
+                        let hide_key = self.hotkey_label(HotkeyAction::ToggleVisibility);
+                        let min_resp = icon_button(
+                            ui,
+                            HeaderIcon::Minimize,
+                            &format!("Minimize / Hide overlay ({hide_key})"),
+                        );
+                        right_start = right_start.min(min_resp.rect.left());
+                        if min_resp.clicked() {
+                            self.visible = false;
+                            self.show_settings = false;
+                            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                        }
                     }
 
                     let more_resp = icon_button_active(
@@ -1810,27 +1817,31 @@ impl OverlayApp {
                         self.needs_affinity_recheck = true;
                     }
 
-                    let (exp_icon, exp_tip) = if self.qa_expanded {
-                        (HeaderIcon::Collapse, "Restore Q&A & transcript split")
-                    } else {
-                        (HeaderIcon::Expand, "Expand Q&A workspace")
-                    };
-                    let exp_resp = icon_button_active(ui, exp_icon, self.qa_expanded, exp_tip);
-                    right_start = right_start.min(exp_resp.rect.left());
-                    if exp_resp.clicked() {
-                        self.qa_expanded = !self.qa_expanded;
-                        self.transcript_collapsed = self.qa_expanded;
+                    if show_expand_btn {
+                        let (exp_icon, exp_tip) = if self.qa_expanded {
+                            (HeaderIcon::Collapse, "Restore Q&A & transcript split")
+                        } else {
+                            (HeaderIcon::Expand, "Expand Q&A workspace")
+                        };
+                        let exp_resp = icon_button_active(ui, exp_icon, self.qa_expanded, exp_tip);
+                        right_start = right_start.min(exp_resp.rect.left());
+                        if exp_resp.clicked() {
+                            self.qa_expanded = !self.qa_expanded;
+                            self.transcript_collapsed = self.qa_expanded;
+                        }
                     }
 
-                    let move_resp =
-                        icon_button(ui, HeaderIcon::Move, "Drag to move MeetMate overlay")
-                            .interact(Sense::click_and_drag());
-                    right_start = right_start.min(move_resp.rect.left());
-                    if move_resp.hovered() {
-                        ctx.set_cursor_icon(CursorIcon::Grab);
-                    }
-                    if move_resp.drag_started_by(egui::PointerButton::Primary) {
-                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    if show_move_btn {
+                        let move_resp =
+                            icon_button(ui, HeaderIcon::Move, "Drag to move MeetMate overlay")
+                                .interact(Sense::click_and_drag());
+                        right_start = right_start.min(move_resp.rect.left());
+                        if move_resp.hovered() {
+                            ctx.set_cursor_icon(CursorIcon::Grab);
+                        }
+                        if move_resp.drag_started_by(egui::PointerButton::Primary) {
+                            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                        }
                     }
 
                     right_start
@@ -2002,12 +2013,23 @@ impl OverlayApp {
         let preview_q = self.current_question_preview();
         let clear_key = self.hotkey_label(HotkeyAction::Clear);
 
+        let strip_w = inner_rect.width();
+        let show_clear_label = strip_w >= 460.0;
+        let max_chips = if strip_w < 430.0 {
+            2
+        } else if strip_w < 560.0 {
+            3
+        } else {
+            4
+        };
+        let chip_chars = if strip_w < 400.0 { 18 } else { 24 };
+
         strip_ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             paint_question_waveform(ui, active_listening);
 
-            let right_reserve = 122.0;
-            let chips_w = (ui.available_width() - right_reserve).max(70.0);
+            let right_reserve = if show_clear_label { 122.0 } else { 74.0 };
+            let chips_w = (ui.available_width() - right_reserve).max(60.0);
             ui.allocate_ui_with_layout(
                 egui::vec2(chips_w, 28.0),
                 egui::Layout::left_to_right(egui::Align::Center),
@@ -2015,7 +2037,7 @@ impl OverlayApp {
                     ui.set_clip_rect(ui.max_rect());
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if let Some(q) = &preview_q {
-                        let chips = split_question_chips(q, 4, 24);
+                        let chips = split_question_chips(q, max_chips, chip_chars);
                         for chip in &chips {
                             let chip_bg = with_alpha(ANSWER_CARD_BG, 225);
                             Frame::new()
@@ -2037,7 +2059,11 @@ impl OverlayApp {
                         } else {
                             "Waiting for next question..."
                         };
-                        ui.label(RichText::new(empty_msg).size(12.0).color(TEXT_MUTED));
+                        ui.label(
+                            RichText::new(truncate_label(empty_msg, (chips_w / 6.5) as usize))
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        );
                     }
                 },
             );
@@ -2057,7 +2083,7 @@ impl OverlayApp {
                 if toolbar_pill_button(
                     ui,
                     HeaderIcon::Trash,
-                    Some("Clear"),
+                    if show_clear_label { Some("Clear") } else { None },
                     false,
                     &format!("Clear transcript & answers ({clear_key})"),
                 )
@@ -2187,9 +2213,15 @@ impl OverlayApp {
 
             // Pinned Q&A header
             ui.horizontal(|ui| {
+                let card_w = ui.available_width();
                 paint_sparkle_icon(ui, PRIMARY_ACCENT);
+                let title = if card_w < 390.0 {
+                    "Answer"
+                } else {
+                    "Suggested Answer"
+                };
                 ui.label(
-                    RichText::new("Suggested Answer")
+                    RichText::new(title)
                         .strong()
                         .size(15.0)
                         .color(TEXT_PRIMARY),
@@ -2213,15 +2245,17 @@ impl OverlayApp {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let (exp_lbl, exp_tip) = if self.qa_expanded {
-                        ("Collapse", "Restore Q&A & transcript split")
-                    } else {
-                        ("Expand", "Expand Q&A workspace")
-                    };
-                    if ui.small_button(exp_lbl).on_hover_text(exp_tip).clicked() {
-                        self.qa_expanded = !self.qa_expanded;
-                        self.transcript_collapsed = self.qa_expanded;
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if card_w >= 430.0 {
+                        let (exp_lbl, exp_tip) = if self.qa_expanded {
+                            ("Collapse", "Restore Q&A & transcript split")
+                        } else {
+                            ("Expand", "Expand Q&A workspace")
+                        };
+                        if ui.small_button(exp_lbl).on_hover_text(exp_tip).clicked() {
+                            self.qa_expanded = !self.qa_expanded;
+                            self.transcript_collapsed = self.qa_expanded;
+                        }
                     }
 
                     let copy_key = self.hotkey_label(HotkeyAction::CopyAnswer);
@@ -2272,9 +2306,9 @@ impl OverlayApp {
             });
             ui.add_space(6.0);
 
-            // Reserve space for subtle Q&A metadata footer when an answer exists
+            // Reserve explicit space for divider + Q&A metadata footer so bottom text never clips
             let has_footer_meta = current_answer.is_some();
-            let meta_footer_h = if has_footer_meta { 22.0 } else { 0.0 };
+            let meta_footer_h = if has_footer_meta { 28.0 } else { 0.0 };
             let scroll_h = (ui.available_height() - meta_footer_h).max(24.0);
 
             egui::ScrollArea::vertical()
@@ -2451,21 +2485,38 @@ impl OverlayApp {
                 });
 
             if let Some(entry) = &current_answer {
+                let card_w = ui.available_width();
                 ui.add_space(4.0);
+                let div_r = ui
+                    .allocate_exact_size(egui::vec2(card_w, 1.0), Sense::hover())
+                    .0;
+                ui.painter().line_segment(
+                    [div_r.left_center(), div_r.right_center()],
+                    Stroke::new(1.0, with_alpha(CARD_BORDER, 110)),
+                );
+                ui.add_space(3.0);
                 ui.horizontal(|ui| {
                     let left_meta = format!("Answer · {}", entry.created_at_label);
                     ui.label(RichText::new(left_meta).size(11.5).color(TEXT_MUTED));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(egui::Button::new(RichText::new("Copy").size(11.5).color(TEXT_SECONDARY)).frame(false))
-                            .clicked()
+                        if card_w >= 430.0
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Copy").size(11.5).color(TEXT_SECONDARY),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
                         {
                             self.copy_current_answer(ctx);
                         }
                         if let Some(model) = &entry.model {
+                            let max_chars = if card_w < 430.0 { 18 } else { 32 };
+                            let short_m = truncate_label(model, max_chars);
                             let right_meta = match entry.first_word_ms {
-                                Some(ms) => format!("{model} · {ms} ms"),
-                                None => model.clone(),
+                                Some(ms) => format!("{short_m} · {ms} ms"),
+                                None => short_m,
                             };
                             ui.label(RichText::new(right_meta).size(11.5).color(TEXT_MUTED));
                         }
@@ -2857,7 +2908,7 @@ impl OverlayApp {
             egui::ViewportBuilder::default()
                 .with_title("MeetMate Settings")
                 .with_inner_size([760.0, 560.0])
-                .with_min_inner_size([460.0, 380.0])
+                .with_min_inner_size([340.0, 320.0])
                 .with_decorations(false)
                 .with_transparent(true)
                 .with_taskbar(self.settings_viewport_taskbar)
@@ -2900,13 +2951,18 @@ impl OverlayApp {
                             ui.new_child(egui::UiBuilder::new().max_rect(hdr_inner));
                         hdr_ui.set_clip_rect(hdr_inner);
                         hdr_ui.horizontal_centered(|ui| {
+                            let hdr_w = ui.available_width();
                             ui.spacing_mut().item_spacing.x = 10.0;
                             paint_brand_icon(ui);
                             ui.label(
-                                RichText::new("MeetMate Settings")
-                                    .strong()
-                                    .size(18.0)
-                                    .color(TEXT_PRIMARY),
+                                RichText::new(if hdr_w < 370.0 {
+                                    "Settings"
+                                } else {
+                                    "MeetMate Settings"
+                                })
+                                .strong()
+                                .size(if hdr_w < 370.0 { 16.0 } else { 18.0 })
+                                .color(TEXT_PRIMARY),
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -2919,7 +2975,7 @@ impl OverlayApp {
                                     .fill(SETTINGS_INPUT_BG)
                                     .stroke(Stroke::new(1.0, CARD_BORDER))
                                     .corner_radius(CornerRadius::same(10))
-                                    .min_size(egui::vec2(78.0, 32.0));
+                                    .min_size(egui::vec2(70.0, 32.0));
                                     let close_resp = ui.add(close_btn);
                                     close_min_x = close_resp.rect.left();
                                     if close_resp.clicked() {
@@ -3092,6 +3148,8 @@ impl OverlayApp {
                             .max_height(scroll_rect.height().max(40.0))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                // Leave breathing room for the vertical scrollbar so card borders & keycaps never clip.
+                                ui.set_width((ui.available_width() - 10.0).max(180.0));
                                 let Ok(mut state_guard) = bridge.lock() else {
                                     return;
                                 };
@@ -3108,7 +3166,7 @@ impl OverlayApp {
                                             Some("Customize the look and feel"),
                                             |ui| {
                                                 let avail_w = ui.available_width();
-                                                let two_col = avail_w >= 410.0;
+                                                let two_col = avail_w >= 470.0;
                                                 let mut render_opacity = |ui: &mut egui::Ui, sw: f32| {
                                                     let mut chg = false;
                                                     ui.horizontal(|ui| {
@@ -3298,34 +3356,28 @@ impl OverlayApp {
                                                         state.one_click_update_requested = true;
                                                         need_root_repaint = true;
                                                     }
-
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            let reset_btn = egui::Button::new(
-                                                                RichText::new("↻  Reset Settings")
-                                                                    .size(12.5)
-                                                                    .color(TEXT_PRIMARY),
-                                                            )
-                                                            .fill(SETTINGS_INPUT_BG)
-                                                            .stroke(Stroke::new(1.0, CARD_BORDER))
-                                                            .corner_radius(CornerRadius::same(10))
-                                                            .min_size(egui::vec2(124.0, 32.0));
-                                                            if ui
-                                                                .add(reset_btn)
-                                                                .on_hover_text(
-                                                                    "Reset UI, model, and speaker defaults (keeps saved API keys & context)",
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                state.reset_settings_requested =
-                                                                    true;
-                                                                need_root_repaint = true;
-                                                            }
-                                                        },
-                                                    );
+                                                });
+                                                ui.add_space(6.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    let reset_btn = egui::Button::new(
+                                                        RichText::new("↻  Reset Settings")
+                                                            .size(12.5)
+                                                            .color(TEXT_PRIMARY),
+                                                    )
+                                                    .fill(SETTINGS_INPUT_BG)
+                                                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                                                    .corner_radius(CornerRadius::same(10))
+                                                    .min_size(egui::vec2(124.0, 32.0));
+                                                    if ui
+                                                        .add(reset_btn)
+                                                        .on_hover_text(
+                                                            "Reset UI, model, and speaker defaults (keeps saved API keys & context)",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        state.reset_settings_requested = true;
+                                                        need_root_repaint = true;
+                                                    }
                                                 });
 
                                                 if let UpdateStatus::Downloading {
@@ -3605,14 +3657,14 @@ impl OverlayApp {
                                                 );
 
                                                 ui.add_space(6.0);
-                                                ui.horizontal(|ui| {
+                                                ui.horizontal_wrapped(|ui| {
                                                     ui.label(
                                                         RichText::new("Speaker Confidence:")
                                                             .size(13.0)
                                                             .color(TEXT_SECONDARY),
                                                     );
                                                     ui.spacing_mut().slider_width =
-                                                        (ui.available_width() - 210.0).max(80.0);
+                                                        (ui.available_width() - 200.0).max(70.0);
                                                     if ui
                                                         .add(
                                                             egui::Slider::new(
@@ -3651,8 +3703,10 @@ impl OverlayApp {
                                                                     .size(12.5)
                                                                     .color(THEM_SPEAKER),
                                                             );
+                                                            let name_w = (ui.available_width() - 40.0)
+                                                                .clamp(90.0, 220.0);
                                                             let resp = ui.add_sized(
-                                                                [220.0, 32.0],
+                                                                [name_w, 32.0],
                                                                 egui::TextEdit::singleline(&mut name),
                                                             );
                                                             if resp.changed() {
@@ -4132,14 +4186,15 @@ fn render_api_key_row(
 ) -> bool {
     let mut need_root_repaint = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.0).color(TEXT_MUTED));
-        let edit_w = (ui.available_width() - 122.0).max(58.0);
+        ui.label(RichText::new(label).size(12.5).color(TEXT_SECONDARY));
+        let edit_w = (ui.available_width() - 128.0).max(56.0);
         if ui
             .add_sized(
-                [edit_w, 22.0],
+                [edit_w, 32.0],
                 egui::TextEdit::singleline(draft)
                     .password(!*show_key)
-                    .hint_text(hint),
+                    .hint_text(hint)
+                    .align(egui::Align2::LEFT_CENTER),
             )
             .changed()
         {
@@ -4222,26 +4277,48 @@ fn render_model_combo(
     selected: &mut String,
     models: &[ModelInfo],
 ) {
-    ui.horizontal(|ui| {
-        ui.allocate_ui(egui::vec2(88.0, 36.0), |ui| {
-            ui.label(RichText::new(label).size(13.0).color(TEXT_SECONDARY));
-        });
-        let total_w = (ui.available_width() - 8.0).max(150.0);
-        let edit_w = (total_w * 0.54).max(110.0);
-        let combo_w = (total_w - edit_w - 6.0).max(90.0);
-        ui.add_sized(
-            [edit_w, 36.0],
-            egui::TextEdit::singleline(selected).align(egui::Align2::LEFT_CENTER),
-        );
-        egui::ComboBox::from_id_salt(id_salt)
-            .width(combo_w)
-            .selected_text(truncate_label(selected, 20))
-            .show_ui(ui, |ui| {
-                for m in models {
-                    ui.selectable_value(selected, m.id.clone(), &m.id);
-                }
+    let wide = ui.available_width() >= 360.0;
+    if wide {
+        ui.horizontal(|ui| {
+            ui.allocate_ui(egui::vec2(88.0, 36.0), |ui| {
+                ui.label(RichText::new(label).size(13.0).color(TEXT_SECONDARY));
             });
-    });
+            let total_w = (ui.available_width() - 8.0).max(140.0);
+            let edit_w = (total_w * 0.54).max(100.0);
+            let combo_w = (total_w - edit_w - 6.0).max(80.0);
+            ui.add_sized(
+                [edit_w, 36.0],
+                egui::TextEdit::singleline(selected).align(egui::Align2::LEFT_CENTER),
+            );
+            egui::ComboBox::from_id_salt(id_salt)
+                .width(combo_w)
+                .selected_text(truncate_label(selected, 20))
+                .show_ui(ui, |ui| {
+                    for m in models {
+                        ui.selectable_value(selected, m.id.clone(), &m.id);
+                    }
+                });
+        });
+    } else {
+        ui.label(RichText::new(label).size(12.5).color(TEXT_SECONDARY));
+        ui.horizontal(|ui| {
+            let total_w = ui.available_width().max(160.0);
+            let edit_w = (total_w * 0.56).max(88.0);
+            let combo_w = (total_w - edit_w - 6.0).max(66.0);
+            ui.add_sized(
+                [edit_w, 34.0],
+                egui::TextEdit::singleline(selected).align(egui::Align2::LEFT_CENTER),
+            );
+            egui::ComboBox::from_id_salt(id_salt)
+                .width(combo_w)
+                .selected_text(truncate_label(selected, 14))
+                .show_ui(ui, |ui| {
+                    for m in models {
+                        ui.selectable_value(selected, m.id.clone(), &m.id);
+                    }
+                });
+        });
+    }
 }
 
 fn render_stt_alert(ui: &mut egui::Ui, msg: &str, is_error: bool) {
@@ -4295,7 +4372,7 @@ fn render_hotkeys_card(ui: &mut egui::Ui, hotkey_statuses: &[HotkeyRegistrationS
         "Hotkeys",
         Some("Quick actions to control MeetMate"),
         |ui| {
-            let two_col = ui.available_width() >= 410.0;
+            let two_col = ui.available_width() >= 470.0;
             let render_row = |ui: &mut egui::Ui, hk: &HotkeyRegistrationStatus| {
                 ui.horizontal(|ui| {
                     ui.label(
@@ -4313,7 +4390,7 @@ fn render_hotkeys_card(ui: &mut egui::Ui, hotkey_statuses: &[HotkeyRegistrationS
                             .fill(SETTINGS_INPUT_BG)
                             .corner_radius(CornerRadius::same(8))
                             .stroke(Stroke::new(1.0, CARD_BORDER))
-                            .inner_margin(Margin::symmetric(10, 4))
+                            .inner_margin(Margin::symmetric(8, 4))
                             .show(ui, |ui| {
                                 ui.label(RichText::new(hk.binding.display()).size(12.0).color(c));
                             });
@@ -4558,19 +4635,20 @@ fn render_audio_device_meter(
     };
     let active = !paused && status.state == StreamState::Listening;
 
-    ui.horizontal(|ui| {
-        ui.allocate_ui(egui::vec2(60.0, 20.0), |ui| {
-            ui.label(RichText::new(short_label).strong().size(13.0).color(accent));
-        });
+    let row_w = ui.available_width();
+    let segs = if row_w < 340.0 { 12 } else { 18 };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(short_label).strong().size(13.0).color(accent));
         ui.label(RichText::new(role_desc).size(12.0).color(TEXT_MUTED));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            segmented_level_meter(ui, level, active, 18);
+            segmented_level_meter(ui, level, active, segs);
         });
     });
     ui.add_space(4.0);
+    let max_chars = ((row_w / 7.0) as usize).clamp(24, 68);
     egui::ComboBox::from_id_salt(format!("audio_dev_{short_label}"))
-        .width(ui.available_width())
-        .selected_text(truncate_label(&device_display, 64))
+        .width(row_w.max(120.0))
+        .selected_text(truncate_label(&device_display, max_chars))
         .show_ui(ui, |ui| {
             ui.label(
                 RichText::new(format!("Active default: {device_display}"))
@@ -4907,7 +4985,7 @@ pub fn compute_overlay_card_heights(avail_cards_h: f32) -> (f32, f32) {
     const DEFAULT_TRANSCRIPT_H: f32 = 102.0;
 
     if avail_cards_h <= DEFAULT_CARDS_H {
-        let min_t = 60.0f32.min(avail_cards_h * 0.28);
+        let min_t = 44.0f32.min(avail_cards_h * 0.28);
         let transcript_h = (avail_cards_h * 0.28).clamp(min_t, DEFAULT_TRANSCRIPT_H);
         let answer_h = (avail_cards_h - transcript_h).max(48.0);
         (answer_h, transcript_h)
@@ -5054,6 +5132,11 @@ mod tests {
 
     #[test]
     fn allocates_70_30_split_and_gives_resize_space_primarily_to_answer() {
+        let (ans_small, tr_small) = compute_overlay_card_heights(180.0);
+        assert!(ans_small >= 48.0);
+        assert!(tr_small >= 44.0);
+        assert!((ans_small + tr_small - 180.0).abs() < 0.01);
+
         let (ans_def, tr_def) = compute_overlay_card_heights(362.0);
         assert!(tr_def <= 104.0);
         assert!((ans_def / 362.0 - 0.72).abs() < 0.03);

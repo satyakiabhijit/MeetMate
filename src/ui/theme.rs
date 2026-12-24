@@ -405,19 +405,31 @@ pub fn settings_nav_button(
     } else {
         TEXT_SECONDARY
     };
-    draw_vector_icon(
-        ui.painter(),
-        Pos2::new(rect.left() + 18.0, rect.center().y),
-        icon,
-        fg,
-    );
-    let galley = ui.painter().layout_no_wrap(
+    let clipped = ui.painter().with_clip_rect(rect.shrink(2.0));
+    if width < 76.0 {
+        draw_vector_icon(&clipped, rect.center(), icon, fg);
+        return resp.on_hover_text(label);
+    }
+    let compact = width < 126.0;
+    let icon_x = if compact {
+        rect.left() + 14.0
+    } else {
+        rect.left() + 18.0
+    };
+    let text_x = if compact {
+        rect.left() + 26.0
+    } else {
+        rect.left() + 34.0
+    };
+    draw_vector_icon(&clipped, Pos2::new(icon_x, rect.center().y), icon, fg);
+    let font_size = if compact { 12.0 } else { 13.0 };
+    let galley = clipped.layout_no_wrap(
         label.to_string(),
-        egui::FontId::proportional(13.0),
+        egui::FontId::proportional(font_size),
         fg,
     );
-    ui.painter().galley(
-        Pos2::new(rect.left() + 34.0, rect.center().y - galley.size().y * 0.5),
+    clipped.galley(
+        Pos2::new(text_x, rect.center().y - galley.size().y * 0.5),
         galley,
         fg,
     );
