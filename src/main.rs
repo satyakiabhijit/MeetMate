@@ -70,7 +70,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("MeetMate")
         .with_inner_size([config.default_width, config.default_height])
-        .with_min_inner_size([360.0, 240.0])
+        .with_min_inner_size([440.0, 320.0])
         .with_decorations(false)
         .with_transparent(true)
         .with_resizable(true)

@@ -107,10 +107,10 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            overlay_opacity: 0.80,
+            overlay_opacity: 0.92,
             font_size: 16.0,
-            default_width: 520.0,
-            default_height: 440.0,
+            default_width: 760.0,
+            default_height: 520.0,
             stt_model: "gemini-transcribe-live-1".to_string(),
             language_code: "en-US".to_string(),
             answer_provider: AnswerProvider::Google,
@@ -201,14 +201,24 @@ impl AppConfig {
     pub fn load() -> Self {
         let primary = Self::config_path();
         if let Ok(raw) = std::fs::read_to_string(&primary)
-            && let Ok(cfg) = serde_json::from_str::<Self>(&raw)
+            && let Ok(mut cfg) = serde_json::from_str::<Self>(&raw)
         {
+            if (cfg.default_width - 520.0).abs() < 1.0 && (cfg.default_height - 440.0).abs() < 1.0
+            {
+                cfg.default_width = 760.0;
+                cfg.default_height = 520.0;
+            }
             return cfg;
         }
         if let Some(legacy) = Self::legacy_config_path()
             && let Ok(raw) = std::fs::read_to_string(&legacy)
-            && let Ok(cfg) = serde_json::from_str::<Self>(&raw)
+            && let Ok(mut cfg) = serde_json::from_str::<Self>(&raw)
         {
+            if (cfg.default_width - 520.0).abs() < 1.0 && (cfg.default_height - 440.0).abs() < 1.0
+            {
+                cfg.default_width = 760.0;
+                cfg.default_height = 520.0;
+            }
             let _ = cfg.save();
             return cfg;
         }

@@ -29,13 +29,15 @@ use crate::platform::updater::{self, CURRENT_VERSION, UpdateCheckOutcome, Update
 use crate::stt::gemini_live::GeminiLiveSttProvider;
 use crate::stt::{SttCommand, SttConfig, SttConnectionState, SttEvent, SttHandle};
 use crate::ui::theme::{
-    ANSWER_CARD_BG, ANSWER_CARD_BRIGHT_BG, ANSWER_CARD_PADDING, BUTTON_HOVER, BUTTON_RADIUS,
-    CARD_BORDER, CARD_PADDING, CARD_RADIUS, CONTROL_SPACING, ERROR_RED, HeaderIcon, LISTENING_GREEN,
-    ME_SPEAKER, OUTER_PADDING, PAUSED_AMBER, PILL_RADIUS, PRIMARY_ACCENT, SECTION_SPACING,
-    TEXT_MUTED, TEXT_PRIMARY, THEM_SPEAKER, TRANSCRIPT_CARD_BG, TRANSCRIPT_CARD_PADDING,
-    TRANSCRIPT_CARD_QUIET_BG, WINDOW_BG, WINDOW_RADIUS, accent_button, configure_glass_visuals,
-    icon_button, install_windows_fonts, paint_brand_icon, paint_chat_icon, paint_check_icon,
-    paint_resize_grip, paint_sparkle_icon, segmented_level_meter, toggle_switch, with_alpha,
+    ANSWER_CARD_BG, ANSWER_CARD_PADDING, BUTTON_HOVER, BUTTON_RADIUS, CARD_BORDER, CARD_PADDING,
+    CARD_RADIUS, CODE_BLOCK_BG, CONTROL_SPACING, ERROR_RED, HeaderIcon, LISTENING_GREEN,
+    ME_SPEAKER, OUTER_PADDING, PAUSED_AMBER, PILL_RADIUS, PRIMARY_ACCENT, QUESTION_STRIP_BG,
+    QUESTION_STRIP_HEIGHT, SECTION_SPACING, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    THEM_SPEAKER, TOOLBAR_BG, TOOLBAR_HEIGHT, TRANSCRIPT_CARD_BG, TRANSCRIPT_CARD_PADDING,
+    WINDOW_BG, WINDOW_RADIUS, accent_button, answer_gradient_button, configure_glass_visuals,
+    end_danger_button, icon_button, icon_button_active, install_windows_fonts, paint_brand_icon,
+    paint_bullet_dot, paint_chat_icon, paint_question_waveform, paint_resize_grip,
+    paint_sparkle_icon, segmented_level_meter, toggle_switch, toolbar_pill_button, with_alpha,
 };
 
 const RESIZE_BORDER: f32 = 5.0;
@@ -60,6 +62,7 @@ struct AnswerEntry {
     bullets: Vec<String>,
     model: Option<String>,
     first_word_ms: Option<u64>,
+    created_at_label: String,
     status: AnswerEntryStatus,
 }
 
@@ -131,6 +134,7 @@ struct SettingsBridge {
     one_click_update_requested: bool,
     capture_status: CaptureGuardStatus,
     hotkey_statuses: Vec<HotkeyRegistrationStatus>,
+    reset_settings_requested: bool,
 }
 
 pub struct OverlayApp {
@@ -183,6 +187,10 @@ pub struct OverlayApp {
     groq_models: Vec<ModelInfo>,
     models_status: String,
     transient_notice: Option<String>,
+    transcript_collapsed: bool,
+    qa_expanded: bool,
+    show_more_menu: bool,
+    copied_feedback_at: Option<Instant>,
     settings_bridge: Arc<Mutex<SettingsBridge>>,
 }
 
@@ -368,6 +376,7 @@ impl OverlayApp {
             one_click_update_requested: false,
             capture_status: capture_status.clone(),
             hotkey_statuses: hotkey_statuses.clone(),
+            reset_settings_requested: false,
         }));
 
         let settings_viewport_taskbar = config.show_in_taskbar;
@@ -422,6 +431,10 @@ impl OverlayApp {
             groq_models,
             models_status,
             transient_notice: None,
+            transcript_collapsed: false,
+            qa_expanded: false,
+            show_more_menu: false,
+            copied_feedback_at: None,
             settings_bridge,
         }
     }
@@ -552,6 +565,7 @@ impl OverlayApp {
                 body.push_str(&format!("- {b}\n"));
             }
             ctx.copy_text(body.trim_end().to_string());
+            self.copied_feedback_at = Some(Instant::now());
             self.transient_notice = Some("Copied answer to clipboard".to_string());
         }
     }
@@ -765,6 +779,7 @@ impl OverlayApp {
                         bullets: Vec::new(),
                         model: None,
                         first_word_ms: None,
+                        created_at_label: format_hhmm_time(),
                         status: AnswerEntryStatus::Streaming,
                     });
                     if self.answer_history.len() > 30 {
@@ -1253,6 +1268,31 @@ impl OverlayApp {
                 self.show_settings = false;
                 flush_config_now = true;
             }
+            if bridge.reset_settings_requested {
+                bridge.reset_settings_requested = false;
+                let preserved_context = self.config.context_notes.clone();
+                let mut defaults = AppConfig::default();
+                defaults.context_notes = preserved_context;
+                self.config = defaults;
+                self.exclude_from_capture = true;
+                self.needs_affinity_recheck = true;
+                self.config_dirty = true;
+                flush_config_now = true;
+                bridge.overlay_opacity = self.config.overlay_opacity;
+                bridge.font_size = self.config.font_size;
+                bridge.exclude_from_capture = true;
+                bridge.show_in_taskbar = self.config.show_in_taskbar;
+                bridge.language_draft = self.config.language_code.clone();
+                bridge.answer_provider = self.config.answer_provider;
+                bridge.google_primary_model = self.config.google_primary_model.clone();
+                bridge.google_backup_model = self.config.google_backup_model.clone();
+                bridge.groq_primary_model = self.config.groq_primary_model.clone();
+                bridge.groq_backup_model = self.config.groq_backup_model.clone();
+                bridge.speaker_confidence_threshold = self.config.speaker_confidence_threshold;
+                bridge.headphones_override_confirmed = self.config.headphones_override_confirmed;
+                self.push_answer_config();
+                self.transient_notice = Some("Reset settings to defaults".to_string());
+            }
             if bridge.export_session_requested {
                 bridge.export_session_requested = false;
                 pending_export = true;
@@ -1402,19 +1442,19 @@ impl eframe::App for OverlayApp {
         let panel_frame = Frame::new()
             .fill(with_alpha(WINDOW_BG, bg_alpha))
             .corner_radius(CornerRadius::same(WINDOW_RADIUS))
-            .stroke(Stroke::new(1.0, with_alpha(CARD_BORDER, 200)))
+            .stroke(Stroke::new(1.0, with_alpha(CARD_BORDER, 165)))
             .inner_margin(Margin::same(OUTER_PADDING));
 
         CentralPanel::default().frame(panel_frame).show(ui, |ui| {
-            self.render_header(ui, &ctx, resize_dir.is_some());
+            self.render_toolbar(ui, &ctx, resize_dir.is_some());
 
             if !self.capture_status.all_protected {
-                ui.add_space(CONTROL_SPACING);
+                ui.add_space(SECTION_SPACING);
                 self.render_capture_alert(ui);
             }
 
             if let Some((stt_warn, is_error)) = self.stt_warning_banner() {
-                ui.add_space(CONTROL_SPACING);
+                ui.add_space(SECTION_SPACING);
                 render_stt_alert(ui, &stt_warn, is_error);
             }
 
@@ -1423,7 +1463,7 @@ impl eframe::App for OverlayApp {
                 && classify_output_device_headphone_status(&self.them_status.device_name)
                     == HeadphoneStatus::SpeakersDetected
             {
-                ui.add_space(CONTROL_SPACING);
+                ui.add_space(SECTION_SPACING);
                 render_stt_alert(
                     ui,
                     &format!(
@@ -1434,10 +1474,12 @@ impl eframe::App for OverlayApp {
                 );
             }
 
-            ui.add_space(CONTROL_SPACING);
+            ui.add_space(SECTION_SPACING);
+            self.render_question_strip(ui);
+            ui.add_space(SECTION_SPACING);
 
             let avail = ui.available_rect_before_wrap();
-            let footer_h = 20.0;
+            let footer_h = 18.0;
             let footer_gap = 6.0;
             let body_h = (avail.height() - footer_h - footer_gap).max(40.0);
             let body_rect = Rect::from_min_max(
@@ -1468,161 +1510,448 @@ impl eframe::App for OverlayApp {
 }
 
 impl OverlayApp {
-    fn render_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, on_resize_edge: bool) {
-        let total_w = ui.available_width();
-        let right_reserve = 180.0;
-        let compact_title = total_w < 430.0;
+    fn current_question_preview(&self) -> Option<String> {
+        if let Some(interim) = self.transcript_store.active_them_interim()
+            && !interim.text.trim().is_empty()
+        {
+            return Some(interim.text.trim().to_string());
+        }
+        if let Some(entry) = self.answer_history.get(self.active_answer_idx) {
+            return Some(entry.question.clone());
+        }
+        self.transcript_store.latest_them_line()
+    }
 
-        let header_resp = ui.horizontal(|ui| {
+    fn render_toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, on_resize_edge: bool) {
+        let rect = Rect::from_min_size(
+            ui.cursor().min,
+            egui::vec2(ui.available_width(), TOOLBAR_HEIGHT),
+        );
+        ui.allocate_rect(rect, Sense::hover());
+
+        let surface_alpha = ((self.config.overlay_opacity.clamp(0.35, 0.96) * 0.96 + 0.04) * 248.0)
+            .round() as u8;
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(CARD_RADIUS),
+            with_alpha(TOOLBAR_BG, surface_alpha),
+            Stroke::new(1.0, CARD_BORDER),
+            egui::StrokeKind::Inside,
+        );
+
+        let inner_rect = rect.shrink2(egui::vec2(10.0, 6.0));
+        let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
+        bar_ui.set_clip_rect(inner_rect);
+
+        let width = inner_rect.width();
+        let show_secondary_inline = width >= 685.0;
+        let show_full_labels = width >= 715.0;
+        let compact_title = width < 500.0;
+        let mut more_anchor_rect: Option<Rect> = None;
+
+        let header_resp = bar_ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = CONTROL_SPACING;
-            let left_w = (total_w - right_reserve).max(90.0);
-
-            ui.allocate_ui_with_layout(
-                egui::vec2(left_w, 26.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_clip_rect(ui.max_rect());
-                    paint_brand_icon(ui);
-                    ui.label(
-                        RichText::new("MeetMate")
+            paint_brand_icon(ui);
+            if !compact_title {
+                ui.label(
+                    RichText::new("MeetMate")
                         .strong()
-                        .size(if compact_title { 14.5 } else { 16.0 })
+                        .size(15.0)
                         .color(TEXT_PRIMARY),
-                    );
+                );
+            }
 
-                    if !self.exclude_from_capture {
-                        status_pill(
-                            ui,
-                            "Visible",
-                            ERROR_RED,
-                            with_alpha(ERROR_RED, 45),
-                            Color32::WHITE,
-                        );
-                    } else if !self.capture_status.all_protected {
-                        status_pill(
-                            ui,
-                            "Unprotected",
-                            ERROR_RED,
-                            with_alpha(ERROR_RED, 45),
-                            Color32::WHITE,
-                        );
-                    } else if self.paused {
-                        status_pill(
-                            ui,
-                            "Paused",
-                            PAUSED_AMBER,
-                            with_alpha(PAUSED_AMBER, 35),
-                            Color32::from_rgb(0xFD, 0xE6, 0x8A),
-                        );
-                    } else if self.is_listening() {
-                        status_pill(
-                            ui,
-                            "Listening",
-                            LISTENING_GREEN,
-                            with_alpha(LISTENING_GREEN, 35),
-                            Color32::from_rgb(0xBB, 0xF7, 0xD0),
-                        );
-                    } else {
-                        status_pill(
-                            ui,
-                            "Starting",
-                            TEXT_MUTED,
-                            with_alpha(CARD_BORDER, 90),
-                            TEXT_PRIMARY,
-                        );
-                    }
-                },
+            let (pill_label, dot_col, pill_fill, pill_txt) = if !self.exclude_from_capture {
+                (
+                    "Visible",
+                    ERROR_RED,
+                    with_alpha(ERROR_RED, 45),
+                    Color32::WHITE,
+                )
+            } else if !self.capture_status.all_protected {
+                (
+                    "Unprotected",
+                    ERROR_RED,
+                    with_alpha(ERROR_RED, 45),
+                    Color32::WHITE,
+                )
+            } else if self.paused {
+                (
+                    "Paused",
+                    PAUSED_AMBER,
+                    with_alpha(PAUSED_AMBER, 32),
+                    Color32::from_rgb(0xFD, 0xE6, 0x8A),
+                )
+            } else if self.is_listening() {
+                (
+                    "Listening",
+                    LISTENING_GREEN,
+                    with_alpha(LISTENING_GREEN, 32),
+                    Color32::from_rgb(0xBB, 0xF7, 0xD0),
+                )
+            } else {
+                (
+                    "Starting",
+                    TEXT_MUTED,
+                    with_alpha(CARD_BORDER, 90),
+                    TEXT_PRIMARY,
+                )
+            };
+
+            let pause_key = self.hotkey_label(HotkeyAction::TogglePause);
+            if clickable_status_pill(
+                ui,
+                pill_label,
+                dot_col,
+                pill_fill,
+                pill_txt,
+                &format!("Click to pause/resume ({pause_key})"),
+            )
+            .clicked()
+            {
+                self.set_paused(!self.paused);
+            }
+
+            let sep_rect = ui.allocate_exact_size(egui::vec2(1.0, 20.0), Sense::hover()).0;
+            ui.painter().line_segment(
+                [sep_rect.center_top(), sep_rect.center_bottom()],
+                Stroke::new(1.0, CARD_BORDER),
             );
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let mut left_edge = ui.max_rect().right();
+            let ans_key = self.hotkey_label(HotkeyAction::AnswerNow);
+            if answer_gradient_button(
+                ui,
+                "Answer",
+                &format!("Generate suggested answer for latest 'Them' speech ({ans_key})"),
+            )
+            .clicked()
+            {
+                self.trigger_answer_now();
+            }
 
-                let quit_resp = icon_button(ui, HeaderIcon::Close, "Quit MeetMate");
-                left_edge = left_edge.min(quit_resp.rect.left());
-                if quit_resp.clicked() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let mut right_start = ui.max_rect().right();
+
+                let end_resp = end_danger_button(ui, "End", "End session & quit MeetMate");
+                right_start = right_start.min(end_resp.rect.left());
+                if end_resp.clicked() {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
 
-                let hide_key = self.hotkey_label(HotkeyAction::ToggleVisibility);
-                let hide_resp =
-                    icon_button(ui, HeaderIcon::Minimize, &format!("Hide overlay ({hide_key})"));
-                left_edge = left_edge.min(hide_resp.rect.left());
-                if hide_resp.clicked() {
-                    self.visible = false;
-                    self.show_settings = false;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                let more_resp = icon_button_active(
+                    ui,
+                    HeaderIcon::More,
+                    self.show_more_menu,
+                    "More actions & shortcuts",
+                );
+                right_start = right_start.min(more_resp.rect.left());
+                more_anchor_rect = Some(more_resp.rect);
+                if more_resp.clicked() {
+                    self.show_more_menu = !self.show_more_menu;
                 }
 
-                let settings_resp = icon_button(
-                    ui,
-                    HeaderIcon::Settings,
-                    "Settings, AI keys, models & capture guard",
-                );
-                left_edge = left_edge.min(settings_resp.rect.left());
+                let (exp_icon, exp_tip) = if self.qa_expanded {
+                    (HeaderIcon::Collapse, "Restore Q&A & transcript split")
+                } else {
+                    (HeaderIcon::Expand, "Expand Q&A workspace")
+                };
+                let exp_resp = icon_button_active(ui, exp_icon, self.qa_expanded, exp_tip);
+                right_start = right_start.min(exp_resp.rect.left());
+                if exp_resp.clicked() {
+                    self.qa_expanded = !self.qa_expanded;
+                    self.transcript_collapsed = self.qa_expanded;
+                }
+
+                let move_resp =
+                    icon_button(ui, HeaderIcon::Move, "Drag to move MeetMate overlay")
+                        .interact(Sense::click_and_drag());
+                right_start = right_start.min(move_resp.rect.left());
+                if move_resp.hovered() {
+                    ctx.set_cursor_icon(CursorIcon::Grab);
+                }
+                if move_resp.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+
+                let settings_resp = if show_secondary_inline {
+                    toolbar_pill_button(
+                        ui,
+                        HeaderIcon::Settings,
+                        if show_full_labels { Some("Settings") } else { None },
+                        self.show_settings,
+                        "Open Settings (AI keys, audio devices, capture protection)",
+                    )
+                } else {
+                    icon_button_active(
+                        ui,
+                        HeaderIcon::Settings,
+                        self.show_settings,
+                        "Open Settings",
+                    )
+                };
+                right_start = right_start.min(settings_resp.rect.left());
                 if settings_resp.clicked() {
                     self.show_settings = !self.show_settings;
                     self.needs_affinity_recheck = true;
                 }
 
-                let export_resp = icon_button(
-                    ui,
-                    HeaderIcon::Export,
-                    "Export interview session (Q&As + transcript) to Markdown",
-                );
-                left_edge = left_edge.min(export_resp.rect.left());
-                if export_resp.clicked() {
-                    self.export_interview_session(ctx);
+                if show_secondary_inline {
+                    let chat_resp = toolbar_pill_button(
+                        ui,
+                        HeaderIcon::Chat,
+                        if show_full_labels { Some("Chat") } else { None },
+                        !self.transcript_collapsed,
+                        "Show or collapse Live Transcript panel",
+                    );
+                    right_start = right_start.min(chat_resp.rect.left());
+                    if chat_resp.clicked() {
+                        self.transcript_collapsed = !self.transcript_collapsed;
+                        if !self.transcript_collapsed {
+                            self.qa_expanded = false;
+                        }
+                    }
+
+                    let ss_active = !self.exclude_from_capture;
+                    let ss_resp = toolbar_pill_button(
+                        ui,
+                        HeaderIcon::Screenshot,
+                        if show_full_labels { Some("Screenshot") } else { None },
+                        ss_active,
+                        "Toggle Screenshot Debug Mode (makes overlay temporarily visible in captures)",
+                    );
+                    right_start = right_start.min(ss_resp.rect.left());
+                    if ss_resp.clicked() {
+                        self.exclude_from_capture = !self.exclude_from_capture;
+                        self.needs_affinity_recheck = true;
+                        if let Ok(mut bridge) = self.settings_bridge.lock() {
+                            bridge.exclude_from_capture = self.exclude_from_capture;
+                        }
+                    }
                 }
 
-                let clear_key = self.hotkey_label(HotkeyAction::Clear);
-                let clear_resp = icon_button(
-                    ui,
-                    HeaderIcon::Trash,
-                    &format!("Clear transcript & answers ({clear_key})"),
-                );
-                left_edge = left_edge.min(clear_resp.rect.left());
-                if clear_resp.clicked() {
-                    self.clear_content();
-                }
-
-                let pause_key = self.hotkey_label(HotkeyAction::TogglePause);
-                let (pause_icon, pause_tip) = if self.paused {
-                    (HeaderIcon::Play, format!("Resume ({pause_key})"))
-                } else {
-                    (HeaderIcon::Pause, format!("Pause ({pause_key})"))
-                };
-                let pause_resp = icon_button(ui, pause_icon, &pause_tip);
-                left_edge = left_edge.min(pause_resp.rect.left());
-                if pause_resp.clicked() {
-                    self.set_paused(!self.paused);
-                }
-
-                left_edge
+                right_start
             })
             .inner
         });
 
-        let buttons_min_x = header_resp.inner;
-        if !on_resize_edge {
-            let full_rect = header_resp.response.rect;
-            let drag_right = (buttons_min_x - 8.0).max(full_rect.left());
-            if drag_right > full_rect.left() + 8.0 {
-                let drag_rect =
-                    Rect::from_min_max(full_rect.min, Pos2::new(drag_right, full_rect.max.y));
-                let drag_sense = ui.interact(
-                    drag_rect,
-                    ui.scope_id().with("header_drag"),
-                    Sense::click_and_drag(),
-                );
-                if drag_sense.hovered() && !ctx.egui_is_using_pointer() {
-                    ui.output_mut(|o| o.cursor_icon = CursorIcon::Grab);
-                }
-                if drag_sense.drag_started_by(egui::PointerButton::Primary) {
-                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                }
+        let right_edge = header_resp.inner;
+        let drag_left = (inner_rect.left() + 180.0).min(right_edge);
+        if !on_resize_edge && right_edge > drag_left + 12.0 {
+            let drag_rect = Rect::from_min_max(
+                Pos2::new(drag_left, rect.top()),
+                Pos2::new(right_edge - 4.0, rect.bottom()),
+            );
+            let drag_sense = ui.interact(
+                drag_rect,
+                ui.scope_id().with("header_drag"),
+                Sense::click_and_drag(),
+            );
+            if drag_sense.hovered() && !ctx.egui_is_using_pointer() {
+                ctx.set_cursor_icon(CursorIcon::Grab);
+            }
+            if drag_sense.drag_started_by(egui::PointerButton::Primary) {
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
         }
+
+        if self.show_more_menu {
+            let anchor = more_anchor_rect.unwrap_or(rect);
+            self.render_more_menu(ctx, anchor);
+        }
+    }
+
+    fn render_more_menu(&mut self, ctx: &egui::Context, anchor: Rect) {
+        let menu_pos = Pos2::new((anchor.right() - 220.0).max(8.0), anchor.bottom() + 6.0);
+        let mut close_menu = false;
+        let area_resp = egui::Area::new(egui::Id::from(ViewportId::from_hash_of("meetmate_more_menu")))
+            .order(egui::Order::Foreground)
+            .fixed_pos(menu_pos)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(with_alpha(TOOLBAR_BG, 252))
+                    .corner_radius(CornerRadius::same(BUTTON_RADIUS))
+                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(204.0);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+
+                        let pause_key = self.hotkey_label(HotkeyAction::TogglePause);
+                        let pause_lbl = if self.paused {
+                            format!("Resume Listening  ({pause_key})")
+                        } else {
+                            format!("Pause Listening  ({pause_key})")
+                        };
+                        if ui.button(pause_lbl).clicked() {
+                            self.set_paused(!self.paused);
+                            close_menu = true;
+                        }
+
+                        let ss_lbl = if self.exclude_from_capture {
+                            "Screenshot Debug Mode: OFF"
+                        } else {
+                            "Screenshot Debug Mode: ON"
+                        };
+                        if ui.button(ss_lbl).clicked() {
+                            self.exclude_from_capture = !self.exclude_from_capture;
+                            self.needs_affinity_recheck = true;
+                            if let Ok(mut bridge) = self.settings_bridge.lock() {
+                                bridge.exclude_from_capture = self.exclude_from_capture;
+                            }
+                            close_menu = true;
+                        }
+
+                        let tr_lbl = if self.transcript_collapsed {
+                            "Show Live Transcript"
+                        } else {
+                            "Collapse Live Transcript"
+                        };
+                        if ui.button(tr_lbl).clicked() {
+                            self.transcript_collapsed = !self.transcript_collapsed;
+                            if !self.transcript_collapsed {
+                                self.qa_expanded = false;
+                            }
+                            close_menu = true;
+                        }
+
+                        if ui.button("Export Session (.md)...").clicked() {
+                            self.export_interview_session(ctx);
+                            close_menu = true;
+                        }
+
+                        if ui.button("Save 10s Debug WAV").clicked() {
+                            if self
+                                .audio_handle
+                                .cmd_tx
+                                .try_send(AudioCommand::StartDebugWavCapture)
+                                .is_ok()
+                            {
+                                self.wav_remaining_secs = Some(10.0);
+                                self.transient_notice =
+                                    Some("Saving 10s WAV (10.0s)...".to_string());
+                            }
+                            close_menu = true;
+                        }
+
+                        let clear_key = self.hotkey_label(HotkeyAction::Clear);
+                        if ui.button(format!("Clear All  ({clear_key})")).clicked() {
+                            self.clear_content();
+                            close_menu = true;
+                        }
+
+                        let hide_key = self.hotkey_label(HotkeyAction::ToggleVisibility);
+                        if ui.button(format!("Hide Overlay  ({hide_key})")).clicked() {
+                            self.visible = false;
+                            self.show_settings = false;
+                            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                            close_menu = true;
+                        }
+                    });
+            });
+
+        if close_menu
+            || (ctx.input(|i| i.pointer.any_pressed())
+                && !area_resp.response.rect.contains(
+                    ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default(),
+                )
+                && !anchor.contains(ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default()))
+            || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.show_more_menu = false;
+        }
+    }
+
+    fn render_question_strip(&mut self, ui: &mut egui::Ui) {
+        let rect = Rect::from_min_size(
+            ui.cursor().min,
+            egui::vec2(ui.available_width(), QUESTION_STRIP_HEIGHT),
+        );
+        ui.allocate_rect(rect, Sense::hover());
+
+        let surface_alpha = ((self.config.overlay_opacity.clamp(0.35, 0.96) * 0.96 + 0.04) * 240.0)
+            .round() as u8;
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(CARD_RADIUS),
+            with_alpha(QUESTION_STRIP_BG, surface_alpha),
+            Stroke::new(1.0, CARD_BORDER),
+            egui::StrokeKind::Inside,
+        );
+
+        let inner_rect = rect.shrink2(egui::vec2(10.0, 6.0));
+        let mut strip_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
+        strip_ui.set_clip_rect(inner_rect);
+
+        let active_listening = !self.paused && self.is_listening();
+        let preview_q = self.current_question_preview();
+        let clear_key = self.hotkey_label(HotkeyAction::Clear);
+
+        strip_ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            paint_question_waveform(ui, active_listening);
+
+            let right_reserve = 122.0;
+            let chips_w = (ui.available_width() - right_reserve).max(70.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(chips_w, 28.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_clip_rect(ui.max_rect());
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if let Some(q) = &preview_q {
+                        let chips = split_question_chips(q, 4, 24);
+                        for chip in &chips {
+                            let chip_bg = with_alpha(ANSWER_CARD_BG, 225);
+                            Frame::new()
+                                .fill(chip_bg)
+                                .corner_radius(CornerRadius::same(PILL_RADIUS))
+                                .stroke(Stroke::new(1.0, with_alpha(CARD_BORDER, 185)))
+                                .inner_margin(Margin::symmetric(10, 4))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(chip)
+                                            .size(12.0)
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                });
+                        }
+                    } else {
+                        let empty_msg = if self.paused {
+                            "Paused — resume listening for live questions"
+                        } else {
+                            "Waiting for next question..."
+                        };
+                        ui.label(RichText::new(empty_msg).size(12.0).color(TEXT_MUTED));
+                    }
+                },
+            );
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (exp_icon, exp_tip) = if self.qa_expanded {
+                    (HeaderIcon::Collapse, "Restore Q&A & transcript split")
+                } else {
+                    (HeaderIcon::Expand, "Expand Q&A workspace")
+                };
+                if icon_button_active(ui, exp_icon, self.qa_expanded, exp_tip).clicked() {
+                    self.qa_expanded = !self.qa_expanded;
+                    self.transcript_collapsed = self.qa_expanded;
+                }
+
+                if toolbar_pill_button(
+                    ui,
+                    HeaderIcon::Trash,
+                    Some("Clear"),
+                    false,
+                    &format!("Clear transcript & answers ({clear_key})"),
+                )
+                .clicked()
+                {
+                    self.clear_content();
+                }
+            });
+        });
     }
 
     fn render_capture_alert(&mut self, ui: &mut egui::Ui) {
@@ -1691,17 +2020,23 @@ impl OverlayApp {
     fn render_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let answer_font_size = self.config.font_size.max(12.0);
         let answer_line_height = answer_font_size * 1.5;
-        let transcript_font_size = (self.config.font_size - 3.0).max(11.0);
-        let answer_alpha = ((self.config.overlay_opacity.clamp(0.35, 0.96) * 0.92 + 0.08) * 244.0)
+        let transcript_font_size = (self.config.font_size - 2.0).clamp(13.0, 15.0);
+        let answer_alpha = ((self.config.overlay_opacity.clamp(0.35, 0.96) * 0.95 + 0.05) * 246.0)
             .round() as u8;
-        let transcript_alpha = ((self.config.overlay_opacity.clamp(0.35, 0.96) * 0.92 + 0.08)
-            * 220.0)
+        let transcript_alpha = ((self.config.overlay_opacity.clamp(0.35, 0.96) * 0.95 + 0.05)
+            * 236.0)
             .round() as u8;
 
         let body_rect = ui.max_rect();
         let gap = SECTION_SPACING;
         let avail_cards_h = (body_rect.height() - gap).max(96.0);
-        let (answer_h, transcript_h) = compute_overlay_card_heights(avail_cards_h);
+        let (answer_h, transcript_h) = if self.transcript_collapsed {
+            let collapsed_h = 40.0_f32.min(avail_cards_h * 0.35);
+            ((avail_cards_h - collapsed_h).max(60.0), collapsed_h)
+        } else {
+            compute_overlay_card_heights(avail_cards_h)
+        };
+
         let answer_rect = Rect::from_min_size(
             body_rect.min,
             egui::vec2(body_rect.width(), answer_h),
@@ -1712,12 +2047,12 @@ impl OverlayApp {
         );
         let current_answer = self.answer_history.get(self.active_answer_idx).cloned();
 
-        // Suggested Answer Card: primary hero component (~70% at default size, absorbs resize growth).
+        // Q&A / Suggested Answer Workspace (~72% default height)
         ui.painter().rect(
             answer_rect,
             CornerRadius::same(CARD_RADIUS),
-            with_alpha(ANSWER_CARD_BRIGHT_BG, answer_alpha),
-            Stroke::new(1.2, with_alpha(PRIMARY_ACCENT, 195)),
+            with_alpha(ANSWER_CARD_BG, answer_alpha),
+            Stroke::new(1.0, CARD_BORDER),
             egui::StrokeKind::Inside,
         );
         let answer_inner_rect = answer_rect.shrink(ANSWER_CARD_PADDING as f32);
@@ -1728,510 +2063,526 @@ impl OverlayApp {
             let is_streaming = current_answer
                 .as_ref()
                 .is_some_and(|e| e.status == AnswerEntryStatus::Streaming);
+            let just_copied = self
+                .copied_feedback_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+            if just_copied {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
 
-                    // Pinned heading, navigation, Copy, and Answer controls stay visible while scrolling.
-                    ui.horizontal(|ui| {
-                        paint_sparkle_icon(ui, BUTTON_HOVER);
-                        ui.label(
-                            RichText::new("Suggested Answer")
-                                .strong()
-                                .size(15.0)
-                                .color(TEXT_PRIMARY),
-                        );
-                        if is_streaming || (!self.paused && self.is_listening()) {
-                            let t = ui.input(|i| i.time);
-                            let pulse = ((t * 4.0).sin() * 0.5 + 0.5) as f32;
-                            let dot_alpha = (110.0 + pulse * 145.0) as u8;
-                            let dot_color = if is_streaming {
-                                PRIMARY_ACCENT
-                            } else {
-                                THEM_SPEAKER
-                            };
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
-                            ui.painter().circle_filled(
-                                dot_rect.center(),
-                                3.5,
-                                with_alpha(dot_color, dot_alpha),
-                            );
+            // Pinned Q&A header
+            ui.horizontal(|ui| {
+                paint_sparkle_icon(ui, PRIMARY_ACCENT);
+                ui.label(
+                    RichText::new("Suggested Answer")
+                        .strong()
+                        .size(15.0)
+                        .color(TEXT_PRIMARY),
+                );
+                if is_streaming || (!self.paused && self.is_listening()) {
+                    let t = ui.input(|i| i.time);
+                    let pulse = ((t * 4.0).sin() * 0.5 + 0.5) as f32;
+                    let dot_alpha = (120.0 + pulse * 135.0) as u8;
+                    let dot_color = if is_streaming {
+                        PRIMARY_ACCENT
+                    } else {
+                        LISTENING_GREEN
+                    };
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+                    ui.painter().circle_filled(
+                        dot_rect.center(),
+                        3.5,
+                        with_alpha(dot_color, dot_alpha),
+                    );
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (exp_lbl, exp_tip) = if self.qa_expanded {
+                        ("Collapse", "Restore Q&A & transcript split")
+                    } else {
+                        ("Expand", "Expand Q&A workspace")
+                    };
+                    if ui.small_button(exp_lbl).on_hover_text(exp_tip).clicked() {
+                        self.qa_expanded = !self.qa_expanded;
+                        self.transcript_collapsed = self.qa_expanded;
+                    }
+
+                    let copy_key = self.hotkey_label(HotkeyAction::CopyAnswer);
+                    let copy_lbl = if just_copied { "Copied" } else { "Copy" };
+                    if ui
+                        .add_enabled(
+                            current_answer.is_some(),
+                            egui::Button::new(copy_lbl).small(),
+                        )
+                        .on_hover_text(format!("Copy question & answer ({copy_key})"))
+                        .clicked()
+                    {
+                        self.copy_current_answer(ctx);
+                    }
+
+                    if !self.answer_history.is_empty() {
+                        let next_key = self.hotkey_label(HotkeyAction::NextAnswer);
+                        let can_next = self.active_answer_idx + 1 < self.answer_history.len();
+                        if ui
+                            .add_enabled(can_next, egui::Button::new("›").small())
+                            .on_hover_text(format!("Next answer ({next_key})"))
+                            .clicked()
+                        {
+                            self.next_answer();
                         }
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let ans_key = self.hotkey_label(HotkeyAction::AnswerNow);
-                            if accent_button(ui, "Answer", true)
-                                .on_hover_text(format!("Answer latest 'Them' line now ({ans_key})"))
-                                .clicked()
-                            {
-                                self.trigger_answer_now();
-                            }
+                        ui.label(
+                            RichText::new(format!(
+                                "{}/{}",
+                                self.active_answer_idx + 1,
+                                self.answer_history.len()
+                            ))
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
+                        );
 
-                            let copy_key = self.hotkey_label(HotkeyAction::CopyAnswer);
-                            if ui
-                                .add_enabled(
-                                    current_answer.is_some(),
-                                    egui::Button::new("Copy").small(),
+                        let prev_key = self.hotkey_label(HotkeyAction::PrevAnswer);
+                        let can_prev = self.active_answer_idx > 0;
+                        if ui
+                            .add_enabled(can_prev, egui::Button::new("‹").small())
+                            .on_hover_text(format!("Previous answer ({prev_key})"))
+                            .clicked()
+                        {
+                            self.prev_answer();
+                        }
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            // Reserve space for subtle Q&A metadata footer when an answer exists
+            let has_footer_meta = current_answer.is_some();
+            let meta_footer_h = if has_footer_meta { 22.0 } else { 0.0 };
+            let scroll_h = (ui.available_height() - meta_footer_h).max(24.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt("answer_scroll")
+                .max_height(scroll_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    match &current_answer {
+                        None => {
+                            let active_key_empty = match self.config.answer_provider {
+                                AnswerProvider::Google => self.gemini_api_key.trim().is_empty(),
+                                AnswerProvider::Groq => self.groq_api_key.trim().is_empty(),
+                            };
+                            let hint = if self.paused {
+                                "Paused — click Paused or press Alt+Shift+P to start listening."
+                            } else if active_key_empty {
+                                match self.config.answer_provider {
+                                    AnswerProvider::Google => {
+                                        "Add your Gemini API key in Settings for live answers."
+                                    }
+                                    AnswerProvider::Groq => {
+                                        "Add your Groq API key in Settings for live answers."
+                                    }
+                                }
+                            } else {
+                                "Listening for questions..."
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(hint)
+                                        .size(answer_font_size)
+                                        .line_height(Some(answer_line_height))
+                                        .color(TEXT_MUTED),
                                 )
-                                .on_hover_text(format!("Copy question & answer ({copy_key})"))
-                                .clicked()
-                            {
-                                self.copy_current_answer(ctx);
-                            }
-
-                            if !self.answer_history.is_empty() {
-                                let next_key = self.hotkey_label(HotkeyAction::NextAnswer);
-                                let can_next =
-                                    self.active_answer_idx + 1 < self.answer_history.len();
-                                if ui
-                                    .add_enabled(can_next, egui::Button::new(">").small())
-                                    .on_hover_text(format!("Next answer ({next_key})"))
-                                    .clicked()
-                                {
-                                    self.next_answer();
-                                }
-
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}/{}",
-                                        self.active_answer_idx + 1,
-                                        self.answer_history.len()
-                                    ))
-                                    .size(11.5)
-                                    .color(TEXT_MUTED),
+                                .wrap(),
+                            );
+                        }
+                        Some(entry) => {
+                            // Question block with message icon + subtle divider
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                paint_chat_icon(ui, TEXT_MUTED);
+                                render_inline_bold_text(
+                                    ui,
+                                    &format!("Question: {}", entry.question.trim()),
+                                    13.5,
+                                    19.5,
+                                    TEXT_SECONDARY,
                                 );
+                            });
+                            ui.add_space(6.0);
+                            let div_rect = ui
+                                .allocate_exact_size(
+                                    egui::vec2(ui.available_width(), 1.0),
+                                    Sense::hover(),
+                                )
+                                .0;
+                            ui.painter().line_segment(
+                                [div_rect.left_center(), div_rect.right_center()],
+                                Stroke::new(1.0, with_alpha(CARD_BORDER, 130)),
+                            );
+                            ui.add_space(8.0);
 
-                                let prev_key = self.hotkey_label(HotkeyAction::PrevAnswer);
-                                let can_prev = self.active_answer_idx > 0;
-                                if ui
-                                    .add_enabled(can_prev, egui::Button::new("<").small())
-                                    .on_hover_text(format!("Previous answer ({prev_key})"))
-                                    .clicked()
-                                {
-                                    self.prev_answer();
-                                }
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-
-                    let scroll_h = ui.available_height().max(24.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("answer_scroll")
-                        .max_height(scroll_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            match &current_answer {
-                                None => {
-                                    let active_key_empty = match self.config.answer_provider {
-                                        AnswerProvider::Google => {
-                                            self.gemini_api_key.trim().is_empty()
-                                        }
-                                        AnswerProvider::Groq => self.groq_api_key.trim().is_empty(),
-                                    };
-                                    let hint = if self.paused {
-                                        "Paused — resume to listen for questions."
-                                    } else if active_key_empty {
-                                        match self.config.answer_provider {
-                                            AnswerProvider::Google => {
-                                                "Add your Gemini API key in Settings for live answers."
-                                            }
-                                            AnswerProvider::Groq => {
-                                                "Add your Groq API key in Settings for live answers."
-                                            }
-                                        }
-                                    } else {
-                                        "Listening for questions..."
-                                    };
+                            match &entry.status {
+                                AnswerEntryStatus::Failed(err) => {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(hint)
+                                            RichText::new(err)
                                                 .size(answer_font_size)
                                                 .line_height(Some(answer_line_height))
-                                                .color(TEXT_MUTED),
+                                                .color(ERROR_RED),
                                         )
                                         .wrap(),
                                     );
                                 }
-                                Some(entry) => {
-                                    let q_short = truncate_label(&entry.question, 140);
-                                    let q_resp = ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!("Q: {q_short}"))
-                                                .strong()
-                                                .size(13.5)
-                                                .line_height(Some(19.0))
-                                                .color(Color32::from_rgb(0x93, 0xC5, 0xFD)),
-                                        )
-                                        .wrap(),
+                                AnswerEntryStatus::Streaming
+                                    if entry.summary.is_none()
+                                        && entry.code_blocks.is_empty()
+                                        && entry.bullets.is_empty() =>
+                                {
+                                    ui.label(
+                                        RichText::new("Generating suggested answer...")
+                                            .italics()
+                                            .size(answer_font_size)
+                                            .line_height(Some(answer_line_height))
+                                            .color(TEXT_MUTED),
                                     );
-                                    if q_short.len() < entry.question.len() {
-                                        q_resp.on_hover_text(&entry.question);
-                                    }
-
-                                    if let Some(model) = &entry.model {
-                                        let meta = match entry.first_word_ms {
-                                            Some(ms) => format!("{model} • {ms} ms first word"),
-                                            None => model.clone(),
-                                        };
-                                        ui.label(
-                                            RichText::new(meta).size(11.5).color(TEXT_MUTED),
+                                }
+                                _ => {
+                                    if let Some(summary) = &entry.summary {
+                                        render_inline_bold_text(
+                                            ui,
+                                            summary,
+                                            answer_font_size,
+                                            answer_line_height,
+                                            TEXT_PRIMARY,
                                         );
-                                    }
-                                    ui.add_space(6.0);
-
-                                    match &entry.status {
-                                        AnswerEntryStatus::Failed(err) => {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(err)
-                                                        .size(answer_font_size)
-                                                        .line_height(Some(answer_line_height))
-                                                        .color(ERROR_RED),
-                                                )
-                                                .wrap(),
-                                            );
-                                        }
-                                        AnswerEntryStatus::Streaming
-                                            if entry.summary.is_none()
-                                                && entry.code_blocks.is_empty()
-                                                && entry.bullets.is_empty() =>
+                                        if !entry.code_blocks.is_empty()
+                                            || !entry.bullets.is_empty()
                                         {
-                                            ui.label(
-                                                RichText::new("Streaming interview answer...")
-                                                    .italics()
-                                                    .size(answer_font_size)
-                                                    .line_height(Some(answer_line_height))
-                                                    .color(TEXT_MUTED),
-                                            );
+                                            ui.add_space(8.0);
                                         }
-                                        _ => {
-                                            if let Some(summary) = &entry.summary {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(summary)
-                                                            .size(answer_font_size)
-                                                            .line_height(Some(answer_line_height))
-                                                            .color(TEXT_PRIMARY),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                                if !entry.code_blocks.is_empty()
-                                                    || !entry.bullets.is_empty()
-                                                {
-                                                    ui.add_space(8.0);
-                                                }
-                                            }
-                                            for (cb_idx, block) in
-                                                entry.code_blocks.iter().enumerate()
-                                            {
-                                                Frame::new()
-                                                    .fill(Color32::from_rgb(0x0B, 0x10, 0x1B))
-                                                    .corner_radius(CornerRadius::same(10))
-                                                    .stroke(Stroke::new(
-                                                        1.0,
-                                                        with_alpha(PRIMARY_ACCENT, 130),
-                                                    ))
-                                                    .inner_margin(Margin::same(10))
-                                                    .show(ui, |ui| {
-                                                        ui.set_width(ui.available_width());
-                                                        ui.horizontal(|ui| {
-                                                            let lang_label =
-                                                                if block.language.is_empty() {
-                                                                    "code"
-                                                                } else {
-                                                                    block.language.as_str()
-                                                                };
-                                                            ui.label(
-                                                                RichText::new(lang_label)
-                                                                    .strong()
-                                                                    .size(11.0)
-                                                                    .color(BUTTON_HOVER),
-                                                            );
-                                                            ui.with_layout(
-                                                                egui::Layout::right_to_left(
-                                                                    egui::Align::Center,
-                                                                ),
-                                                                |ui| {
-                                                                    if ui
-                                                                        .small_button("Copy Code")
-                                                                        .clicked()
-                                                                    {
-                                                                        ctx.copy_text(
-                                                                            block.code.clone(),
-                                                                        );
-                                                                        self.transient_notice =
-                                                                            Some(
-                                                                                "Copied code to clipboard"
-                                                                                    .to_string(),
-                                                                            );
-                                                                    }
-                                                                },
-                                                            );
-                                                        });
-                                                        ui.add_space(4.0);
-                                                        egui::ScrollArea::horizontal()
-                                                            .id_salt((
-                                                                "ans_code",
-                                                                entry.request_id,
-                                                                cb_idx,
-                                                            ))
-                                                            .show(ui, |ui| {
-                                                                ui.label(
-                                                                    RichText::new(&block.code)
-                                                                        .monospace()
-                                                                        .size(13.5)
-                                                                        .line_height(Some(19.0))
-                                                                        .color(Color32::from_rgb(
-                                                                            0xE2, 0xE8, 0xF0,
-                                                                        )),
-                                                                );
-                                                            });
-                                                    });
-                                                ui.add_space(6.0);
-                                            }
-                                            for bullet in entry.bullets.iter().take(4) {
-                                                ui.horizontal_top(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                                    paint_check_icon(
-                                                        ui,
-                                                        answer_line_height,
-                                                        BUTTON_HOVER,
+                                    }
+                                    for (cb_idx, block) in entry.code_blocks.iter().enumerate() {
+                                        Frame::new()
+                                            .fill(CODE_BLOCK_BG)
+                                            .corner_radius(CornerRadius::same(BUTTON_RADIUS))
+                                            .stroke(Stroke::new(1.0, CARD_BORDER))
+                                            .inner_margin(Margin::same(10))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    let lang_label =
+                                                        if block.language.is_empty() {
+                                                            "code"
+                                                        } else {
+                                                            block.language.as_str()
+                                                        };
+                                                    ui.label(
+                                                        RichText::new(lang_label)
+                                                            .strong()
+                                                            .size(11.5)
+                                                            .color(BUTTON_HOVER),
                                                     );
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(bullet)
-                                                                .size(answer_font_size)
-                                                                .line_height(Some(
-                                                                    answer_line_height,
-                                                                ))
-                                                                .color(TEXT_PRIMARY),
-                                                        )
-                                                        .wrap(),
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if ui.small_button("Copy Code").clicked()
+                                                            {
+                                                                ctx.copy_text(block.code.clone());
+                                                                self.transient_notice = Some(
+                                                                    "Copied code to clipboard"
+                                                                        .to_string(),
+                                                                );
+                                                            }
+                                                        },
                                                     );
                                                 });
                                                 ui.add_space(4.0);
-                                            }
-                                        }
+                                                egui::ScrollArea::horizontal()
+                                                    .id_salt((
+                                                        "ans_code",
+                                                        entry.request_id,
+                                                        cb_idx,
+                                                    ))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(&block.code)
+                                                                .monospace()
+                                                                .size(13.5)
+                                                                .line_height(Some(19.0))
+                                                                .color(TEXT_PRIMARY),
+                                                        );
+                                                    });
+                                            });
+                                        ui.add_space(6.0);
+                                    }
+                                    for bullet in entry.bullets.iter().take(4) {
+                                        ui.horizontal_top(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            paint_bullet_dot(
+                                                ui,
+                                                answer_line_height,
+                                                PRIMARY_ACCENT,
+                                            );
+                                            render_inline_bold_text(
+                                                ui,
+                                                bullet,
+                                                answer_font_size,
+                                                answer_line_height,
+                                                TEXT_PRIMARY,
+                                            );
+                                        });
+                                        ui.add_space(4.0);
                                     }
                                 }
                             }
-                        });
+                        }
+                    }
+                });
+
+            if let Some(entry) = &current_answer {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let left_meta = format!("Answer · {}", entry.created_at_label);
+                    ui.label(RichText::new(left_meta).size(11.5).color(TEXT_MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("Copy").size(11.5).color(TEXT_SECONDARY)).frame(false))
+                            .clicked()
+                        {
+                            self.copy_current_answer(ctx);
+                        }
+                        if let Some(model) = &entry.model {
+                            let right_meta = match entry.first_word_ms {
+                                Some(ms) => format!("{model} · {ms} ms"),
+                                None => model.clone(),
+                            };
+                            ui.label(RichText::new(right_meta).size(11.5).color(TEXT_MUTED));
+                        }
+                    });
+                });
+            }
         }
 
-        // Live Transcript Card: darker, quieter, compact reference (~30% / ~100px max at default size).
+        // Live Transcript Panel (~28% default height, collapsible cleanly)
         ui.painter().rect(
             transcript_rect,
             CornerRadius::same(CARD_RADIUS),
-            with_alpha(TRANSCRIPT_CARD_QUIET_BG, transcript_alpha),
-            Stroke::new(1.0, with_alpha(CARD_BORDER, 150)),
+            with_alpha(TRANSCRIPT_CARD_BG, transcript_alpha),
+            Stroke::new(1.0, CARD_BORDER),
             egui::StrokeKind::Inside,
         );
-        let transcript_inner_rect = transcript_rect.shrink(TRANSCRIPT_CARD_PADDING as f32);
+        let tr_pad_y = if self.transcript_collapsed {
+            8.0
+        } else {
+            TRANSCRIPT_CARD_PADDING as f32
+        };
+        let transcript_inner_rect =
+            transcript_rect.shrink2(egui::vec2(TRANSCRIPT_CARD_PADDING as f32, tr_pad_y));
         {
             let mut tr_ui = ui.new_child(egui::UiBuilder::new().max_rect(transcript_inner_rect));
             tr_ui.set_clip_rect(transcript_inner_rect);
             let ui = &mut tr_ui;
 
-                    ui.horizontal(|ui| {
-                        paint_chat_icon(ui, Color32::from_rgb(0x94, 0xA3, 0xB8));
-                        ui.label(
-                            RichText::new("Transcript")
-                                .strong()
-                                .size(13.0)
-                                .color(Color32::from_rgb(0xCB, 0xD5, 0xE1)),
-                        );
-                        if !self.paused && self.is_listening() {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    status_pill(
-                                        ui,
-                                        "Live",
-                                        LISTENING_GREEN,
-                                        with_alpha(LISTENING_GREEN, 28),
-                                        Color32::from_rgb(0xBB, 0xF7, 0xD0),
-                                    );
-                                },
-                            );
+            ui.horizontal(|ui| {
+                paint_chat_icon(ui, TEXT_MUTED);
+                ui.label(
+                    RichText::new("Live Transcript")
+                        .strong()
+                        .size(13.0)
+                        .color(TEXT_SECONDARY),
+                );
+                if !self.paused && self.is_listening() {
+                    status_pill(
+                        ui,
+                        "Live",
+                        LISTENING_GREEN,
+                        with_alpha(LISTENING_GREEN, 28),
+                        Color32::from_rgb(0xBB, 0xF7, 0xD0),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (chev_icon, chev_tip) = if self.transcript_collapsed {
+                        (HeaderIcon::ChevronDown, "Expand Live Transcript")
+                    } else {
+                        (HeaderIcon::ChevronUp, "Collapse Live Transcript")
+                    };
+                    if small_chevron_button(ui, chev_icon, chev_tip).clicked() {
+                        self.transcript_collapsed = !self.transcript_collapsed;
+                        if !self.transcript_collapsed {
+                            self.qa_expanded = false;
                         }
-                    });
-                    ui.add_space(3.0);
+                    }
+                });
+            });
 
-                    let scroll_h = ui.available_height().max(20.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("transcript_scroll")
-                        .max_height(scroll_h)
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            if self.transcript_store.items().is_empty() {
-                                let empty_hint = if self.gemini_api_key.is_empty() {
-                                    "Add your Gemini API key in Settings to start live transcription."
-                                } else {
-                                    "Live transcript will appear here."
-                                };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(empty_hint)
-                                            .size(transcript_font_size)
-                                            .line_height(Some(transcript_font_size * 1.35))
-                                            .color(TEXT_MUTED),
-                                    )
-                                    .wrap(),
-                                );
+            if !self.transcript_collapsed {
+                ui.add_space(4.0);
+                let scroll_h = ui.available_height().max(20.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("transcript_scroll")
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if self.transcript_store.items().is_empty() {
+                            let empty_hint = if self.gemini_api_key.is_empty() {
+                                "Add your Gemini API key in Settings to start live transcription."
                             } else {
-                                let items: Vec<_> = self.transcript_store.items().iter().cloned().collect();
-                                let editing_id = self.editing_turn_id;
+                                "Live transcript will appear here."
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(empty_hint)
+                                        .size(transcript_font_size)
+                                        .line_height(Some(transcript_font_size * 1.35))
+                                        .color(TEXT_MUTED),
+                                )
+                                .wrap(),
+                            );
+                        } else {
+                            let items: Vec<_> =
+                                self.transcript_store.items().iter().cloned().collect();
+                            let editing_id = self.editing_turn_id;
 
-                                for item in &items {
-                                    let (speaker_tag, badge_color, is_clickable) = match item.speaker {
-                                        Speaker::Me => ("Me".to_string(), ME_SPEAKER, false),
-                                        Speaker::Them => {
-                                            let tag = self.transcript_store.format_them_badge(item);
-                                            let color = match &item.them_label {
-                                                Some(ThemSpeakerLabel::Unknown { .. }) => {
-                                                    Color32::from_rgb(0x64, 0x74, 0x8B)
-                                                }
-                                                _ => THEM_SPEAKER,
-                                            };
-                                            (tag, color, true)
+                            for item in &items {
+                                let (speaker_tag, badge_color, is_clickable) = match item.speaker {
+                                    Speaker::Me => ("Me:".to_string(), ME_SPEAKER, false),
+                                    Speaker::Them => {
+                                        let tag =
+                                            format!("{}:", self.transcript_store.format_them_badge(item));
+                                        let color = match &item.them_label {
+                                            Some(ThemSpeakerLabel::Unknown { .. }) => {
+                                                Color32::from_rgb(0x64, 0x74, 0x8B)
+                                            }
+                                            _ => THEM_SPEAKER,
+                                        };
+                                        (tag, color, true)
+                                    }
+                                };
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if is_clickable {
+                                        let btn = egui::Button::new(
+                                            RichText::new(&speaker_tag)
+                                                .strong()
+                                                .size(11.5)
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(badge_color)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(PILL_RADIUS));
+                                        let mut resp = ui.add(btn);
+                                        if let Some(ThemSpeakerLabel::Unknown { reason }) =
+                                            &item.them_label
+                                        {
+                                            resp = resp.on_hover_text(format!(
+                                                "Unknown ({reason}) — click to assign or rename"
+                                            ));
+                                        } else {
+                                            resp = resp.on_hover_text(
+                                                "Click to rename this speaker or reassign line",
+                                            );
                                         }
-                                    };
-
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        if is_clickable {
-                                            let btn = egui::Button::new(
-                                                RichText::new(&speaker_tag)
-                                                    .strong()
-                                                    .size(11.5)
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(badge_color)
-                                            .stroke(Stroke::NONE)
-                                            .corner_radius(CornerRadius::same(PILL_RADIUS));
-                                            let mut resp = ui.add(btn);
-                                            if let Some(ThemSpeakerLabel::Unknown { reason }) =
-                                                &item.them_label
-                                            {
-                                                resp = resp.on_hover_text(format!(
-                                                    "Unknown ({reason}) — click to assign or rename"
-                                                ));
+                                        if resp.clicked() {
+                                            if self.editing_turn_id == Some(item.id) {
+                                                self.editing_turn_id = None;
                                             } else {
-                                                resp = resp.on_hover_text(
-                                                    "Click to rename this speaker or reassign line",
-                                                );
+                                                self.editing_turn_id = Some(item.id);
+                                                self.inline_rename_draft = match &item.them_label {
+                                                    Some(ThemSpeakerLabel::Identified {
+                                                        speaker_id,
+                                                        ..
+                                                    }) => self
+                                                        .transcript_store
+                                                        .speaker_display_name(*speaker_id),
+                                                    _ => String::new(),
+                                                };
                                             }
-                                            if resp.clicked() {
-                                                if self.editing_turn_id == Some(item.id) {
-                                                    self.editing_turn_id = None;
-                                                } else {
-                                                    self.editing_turn_id = Some(item.id);
-                                                    self.inline_rename_draft = match &item.them_label {
-                                                        Some(ThemSpeakerLabel::Identified {
-                                                            speaker_id,
-                                                            ..
-                                                        }) => self
-                                                            .transcript_store
-                                                            .speaker_display_name(*speaker_id),
-                                                        _ => String::new(),
-                                                    };
-                                                }
-                                            }
-                                        } else {
-                                            Frame::new()
-                                                .fill(badge_color)
-                                                .corner_radius(CornerRadius::same(PILL_RADIUS))
-                                                .inner_margin(Margin::symmetric(7, 1))
-                                                .show(ui, |ui| {
-                                                    ui.label(
-                                                        RichText::new(&speaker_tag)
-                                                            .strong()
-                                                            .size(11.5)
-                                                            .color(Color32::WHITE),
-                                                    );
-                                                });
                                         }
-
-                                        let mut text = RichText::new(&item.text)
-                                            .size(transcript_font_size)
-                                            .line_height(Some(transcript_font_size * 1.35));
-                                        if item.is_final {
-                                            text = text.color(TEXT_PRIMARY);
-                                        } else {
-                                            text = text.italics().color(TEXT_MUTED);
-                                        }
-                                        ui.add(egui::Label::new(text).wrap());
-                                    });
-
-                                    if editing_id == Some(item.id) && item.speaker == Speaker::Them {
+                                    } else {
                                         Frame::new()
-                                            .fill(with_alpha(ANSWER_CARD_BG, 235))
-                                            .corner_radius(CornerRadius::same(8))
-                                            .stroke(Stroke::new(1.0, CARD_BORDER))
-                                            .inner_margin(Margin::symmetric(8, 4))
+                                            .fill(badge_color)
+                                            .corner_radius(CornerRadius::same(PILL_RADIUS))
+                                            .inner_margin(Margin::symmetric(8, 2))
                                             .show(ui, |ui| {
-                                                if let Some(ThemSpeakerLabel::Identified {
-                                                    speaker_id,
-                                                    ..
-                                                }) = &item.them_label
-                                                {
-                                                    let sid = *speaker_id;
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        ui.label(
-                                                            RichText::new("Rename:")
-                                                                .size(11.0)
-                                                                .color(TEXT_MUTED),
-                                                        );
-                                                        let edit_resp = ui.add_sized(
-                                                            [120.0, 20.0],
-                                                            egui::TextEdit::singleline(
-                                                                &mut self.inline_rename_draft,
-                                                            )
-                                                            .hint_text("Speaker name"),
-                                                        );
-                                                        let enter_pressed = edit_resp.lost_focus()
-                                                            && ui.input(|i| {
-                                                                i.key_pressed(egui::Key::Enter)
-                                                            });
-                                                        if ui.small_button("Apply").clicked()
-                                                            || enter_pressed
-                                                        {
-                                                            self.transcript_store.rename_speaker(
-                                                                sid,
-                                                                &self.inline_rename_draft,
-                                                            );
-                                                            self.editing_turn_id = None;
-                                                        }
-                                                    });
-                                                }
+                                                ui.label(
+                                                    RichText::new(&speaker_tag)
+                                                        .strong()
+                                                        .size(11.5)
+                                                        .color(Color32::WHITE),
+                                                );
+                                            });
+                                    }
+
+                                    let mut text = RichText::new(&item.text)
+                                        .size(transcript_font_size)
+                                        .line_height(Some(transcript_font_size * 1.35));
+                                    if item.is_final {
+                                        text = text.color(TEXT_PRIMARY);
+                                    } else {
+                                        text = text.italics().color(TEXT_MUTED);
+                                    }
+                                    ui.add(egui::Label::new(text).wrap());
+                                });
+
+                                if editing_id == Some(item.id) && item.speaker == Speaker::Them {
+                                    Frame::new()
+                                        .fill(with_alpha(TOOLBAR_BG, 240))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .stroke(Stroke::new(1.0, CARD_BORDER))
+                                        .inner_margin(Margin::symmetric(8, 4))
+                                        .show(ui, |ui| {
+                                            if let Some(ThemSpeakerLabel::Identified {
+                                                speaker_id,
+                                                ..
+                                            }) = &item.them_label
+                                            {
+                                                let sid = *speaker_id;
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.label(
-                                                        RichText::new("Assign line:")
+                                                        RichText::new("Rename:")
                                                             .size(11.0)
                                                             .color(TEXT_MUTED),
                                                     );
-                                                    for (sid, name) in
-                                                        self.transcript_store.known_speakers()
+                                                    let edit_resp = ui.add_sized(
+                                                        [120.0, 20.0],
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.inline_rename_draft,
+                                                        )
+                                                        .hint_text("Speaker name"),
+                                                    );
+                                                    let enter_pressed = edit_resp.lost_focus()
+                                                        && ui.input(|i| {
+                                                            i.key_pressed(egui::Key::Enter)
+                                                        });
+                                                    if ui.small_button("Apply").clicked()
+                                                        || enter_pressed
                                                     {
-                                                        if ui.small_button(&name).clicked() {
-                                                            self.transcript_store
-                                                                .reassign_line_speaker(
-                                                                    item.id,
-                                                                    ThemSpeakerLabel::Identified {
-                                                                        speaker_id: sid,
-                                                                        confidence: 1.0,
-                                                                    },
-                                                                );
-                                                            self.editing_turn_id = None;
-                                                        }
+                                                        self.transcript_store.rename_speaker(
+                                                            sid,
+                                                            &self.inline_rename_draft,
+                                                        );
+                                                        self.editing_turn_id = None;
                                                     }
-                                                    if ui.small_button("+ New Speaker").clicked() {
-                                                        let sid = self
-                                                            .transcript_store
-                                                            .register_next_speaker_id();
+                                                });
+                                            }
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    RichText::new("Assign line:")
+                                                        .size(11.0)
+                                                        .color(TEXT_MUTED),
+                                                );
+                                                for (sid, name) in
+                                                    self.transcript_store.known_speakers()
+                                                {
+                                                    if ui.small_button(&name).clicked() {
                                                         self.transcript_store
                                                             .reassign_line_speaker(
                                                                 item.id,
@@ -2242,27 +2593,43 @@ impl OverlayApp {
                                                             );
                                                         self.editing_turn_id = None;
                                                     }
-                                                    if ui.small_button("Unknown").clicked() {
-                                                        self.transcript_store
-                                                            .reassign_line_speaker(
-                                                                item.id,
-                                                                ThemSpeakerLabel::Unknown {
-                                                                    reason: "marked by user"
-                                                                        .to_string(),
-                                                                },
-                                                            );
-                                                        self.editing_turn_id = None;
-                                                    }
-                                                    if ui.small_button("Close").clicked() {
-                                                        self.editing_turn_id = None;
-                                                    }
-                                                });
+                                                }
+                                                if ui.small_button("+ New Speaker").clicked() {
+                                                    let sid = self
+                                                        .transcript_store
+                                                        .register_next_speaker_id();
+                                                    self.transcript_store
+                                                        .reassign_line_speaker(
+                                                            item.id,
+                                                            ThemSpeakerLabel::Identified {
+                                                                speaker_id: sid,
+                                                                confidence: 1.0,
+                                                            },
+                                                        );
+                                                    self.editing_turn_id = None;
+                                                }
+                                                if ui.small_button("Unknown").clicked() {
+                                                    self.transcript_store
+                                                        .reassign_line_speaker(
+                                                            item.id,
+                                                            ThemSpeakerLabel::Unknown {
+                                                                reason: "marked by user"
+                                                                    .to_string(),
+                                                            },
+                                                        );
+                                                    self.editing_turn_id = None;
+                                                }
+                                                if ui.small_button("Close").clicked() {
+                                                    self.editing_turn_id = None;
+                                                }
                                             });
-                                    }
-                                    ui.add_space(3.0);
+                                        });
                                 }
+                                ui.add_space(3.0);
                             }
-                        });
+                        }
+                    });
+            }
         }
     }
 
@@ -2851,8 +3218,8 @@ impl OverlayApp {
 
                                         ui.add_space(SECTION_SPACING);
 
-                                        // Card 6: One-Click Updates (GitHub Releases)
-                                        settings_card(ui, "App Updates", |ui| {
+                                        // Card 6: One-Click Updates & Reset Settings
+                                        settings_card(ui, "App Updates & Reset", |ui| {
                                             ui.horizontal(|ui| {
                                                 ui.label(
                                                     RichText::new(format!(
@@ -3033,6 +3400,19 @@ impl OverlayApp {
                                                     "https://github.com/satyakiabhijit/MeetMate/releases/latest",
                                                 );
                                             }
+                                            ui.add_space(6.0);
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .small_button("Reset Settings")
+                                                    .on_hover_text(
+                                                        "Reset UI, model, and speaker defaults (keeps saved API keys & context)",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    state.reset_settings_requested = true;
+                                                    need_root_repaint = true;
+                                                }
+                                            });
                                         });
                                     }
 
@@ -3521,12 +3901,20 @@ fn render_hotkeys_card(ui: &mut egui::Ui, hotkey_statuses: &[HotkeyRegistrationS
                     } else {
                         PAUSED_AMBER
                     };
-                    let resp = ui.label(RichText::new(hk.binding.display()).size(12.0).color(c));
+                    let keycap = Frame::new()
+                        .fill(with_alpha(TRANSCRIPT_CARD_BG, 240))
+                        .corner_radius(CornerRadius::same(6))
+                        .stroke(Stroke::new(1.0, CARD_BORDER))
+                        .inner_margin(Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(hk.binding.display()).size(11.5).color(c));
+                        });
                     if let Some(err) = &hk.error {
-                        resp.on_hover_text(err);
+                        keycap.response.on_hover_text(err);
                     }
                 });
             });
+            ui.add_space(2.0);
         }
     });
 }
@@ -3612,8 +4000,8 @@ fn render_capture_guard_card(
 
 fn settings_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
     Frame::new()
-        .fill(with_alpha(TRANSCRIPT_CARD_BG, 225))
-        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .fill(with_alpha(ANSWER_CARD_BG, 232))
+        .corner_radius(CornerRadius::same(14))
         .stroke(Stroke::new(1.0, CARD_BORDER))
         .inner_margin(Margin::same(CARD_PADDING))
         .show(ui, |ui| {
@@ -3662,6 +4050,149 @@ fn render_stream_row(ui: &mut egui::Ui, status: &AudioStreamStatus, paused: bool
         let text_color = if paused { TEXT_MUTED } else { TEXT_PRIMARY };
         ui.label(RichText::new(detail).size(12.0).color(text_color));
     });
+}
+
+fn clickable_status_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    dot_color: Color32,
+    fill: Color32,
+    text_color: Color32,
+    tooltip: &str,
+) -> egui::Response {
+    let font = egui::FontId::proportional(11.5);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, text_color);
+    let w = galley.size().x + 28.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 24.0), Sense::click());
+    let bg = if resp.hovered() {
+        with_alpha(dot_color, 55)
+    } else {
+        fill
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(PILL_RADIUS), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(PILL_RADIUS),
+        Stroke::new(1.0, with_alpha(dot_color, 145)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter()
+        .circle_filled(Pos2::new(rect.left() + 11.0, rect.center().y), 3.4, dot_color);
+    ui.painter().galley(
+        Pos2::new(rect.left() + 19.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        text_color,
+    );
+    resp.on_hover_text(tooltip)
+}
+
+fn small_chevron_button(ui: &mut egui::Ui, icon: HeaderIcon, tooltip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 20.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(6),
+            with_alpha(CARD_BORDER, 120),
+        );
+    }
+    let col = if resp.hovered() {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    crate::ui::theme::draw_vector_icon(ui.painter(), rect.center(), icon, col);
+    resp.on_hover_text(tooltip)
+}
+
+/// Split a detected question into compact phrase chips for the live question strip.
+fn split_question_chips(question: &str, max_chips: usize, max_chars_per_chip: usize) -> Vec<String> {
+    let words: Vec<&str> = question.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut chips = Vec::new();
+    let mut cur = String::new();
+    let mut words_in_chip = 0usize;
+
+    for w in &words {
+        let next_len = if cur.is_empty() {
+            w.chars().count()
+        } else {
+            cur.chars().count() + 1 + w.chars().count()
+        };
+        if !cur.is_empty() && (words_in_chip >= 3 || next_len > max_chars_per_chip) {
+            chips.push(truncate_label(&cur, max_chars_per_chip));
+            cur.clear();
+            words_in_chip = 0;
+            if chips.len() >= max_chips {
+                break;
+            }
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(w);
+        words_in_chip += 1;
+    }
+    if !cur.is_empty() && chips.len() < max_chips {
+        let was_truncated = chips.len() + 1 == max_chips
+            && words.len() > chips.iter().map(|c| c.split_whitespace().count()).sum::<usize>() + words_in_chip;
+        let text = if was_truncated {
+            format!("{}…", truncate_label(&cur, max_chars_per_chip.saturating_sub(1)))
+        } else {
+            truncate_label(&cur, max_chars_per_chip)
+        };
+        chips.push(text);
+    }
+    chips
+}
+
+/// Render wrapped prose supporting inline `**bold**` spans cleanly without boxing paragraphs.
+fn render_inline_bold_text(
+    ui: &mut egui::Ui,
+    text: &str,
+    font_size: f32,
+    line_height: f32,
+    base_color: Color32,
+) {
+    let mut job = egui::text::LayoutJob::default();
+    let normal_fmt = egui::TextFormat {
+        font_id: egui::FontId::proportional(font_size),
+        color: base_color,
+        line_height: Some(line_height),
+        ..Default::default()
+    };
+    let bold_fmt = egui::TextFormat {
+        font_id: egui::FontId::proportional(font_size),
+        color: TEXT_PRIMARY,
+        line_height: Some(line_height),
+        ..Default::default()
+    };
+
+    let mut rest = text;
+    while let Some(open) = rest.find("**") {
+        let before = &rest[..open];
+        if !before.is_empty() {
+            job.append(&before.replace('`', ""), 0.0, normal_fmt.clone());
+        }
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("**") {
+            let bold_seg = &after_open[..close];
+            if !bold_seg.is_empty() {
+                job.append(&bold_seg.replace('`', ""), 0.0, bold_fmt.clone());
+            }
+            rest = &after_open[close + 2..];
+        } else {
+            job.append(&after_open.replace('`', ""), 0.0, normal_fmt.clone());
+            rest = "";
+            break;
+        }
+    }
+    if !rest.is_empty() {
+        job.append(&rest.replace('`', ""), 0.0, normal_fmt);
+    }
+    ui.add(egui::Label::new(job).wrap());
 }
 
 fn status_pill(
@@ -3836,23 +4367,35 @@ fn spawn_one_click_install(
     });
 }
 
-/// Allocate ~70% to Suggested Answer and ~30% (capped around 100 px at default size) to Transcript,
-/// directing additional resize height primarily to Suggested Answer.
+/// Allocate ~72% to Q&A and ~28% to Live Transcript at default size,
+/// directing additional resize height primarily to Q&A while keeping Transcript scrollable.
 pub fn compute_overlay_card_heights(avail_cards_h: f32) -> (f32, f32) {
-    const DEFAULT_CARDS_H: f32 = 336.0;
-    const DEFAULT_TRANSCRIPT_CAP: f32 = 100.0;
+    const DEFAULT_CARDS_H: f32 = 362.0;
+    const DEFAULT_TRANSCRIPT_H: f32 = 102.0;
 
     if avail_cards_h <= DEFAULT_CARDS_H {
-        let min_t = 58.0f32.min(avail_cards_h * 0.30);
-        let transcript_h = (avail_cards_h * 0.30).clamp(min_t, DEFAULT_TRANSCRIPT_CAP);
+        let min_t = 60.0f32.min(avail_cards_h * 0.28);
+        let transcript_h = (avail_cards_h * 0.28).clamp(min_t, DEFAULT_TRANSCRIPT_H);
         let answer_h = (avail_cards_h - transcript_h).max(48.0);
         (answer_h, transcript_h)
     } else {
         let extra = avail_cards_h - DEFAULT_CARDS_H;
-        let transcript_h = (DEFAULT_TRANSCRIPT_CAP + extra * 0.12).min(140.0);
+        let transcript_h = (DEFAULT_TRANSCRIPT_H + extra * 0.12).min(156.0);
         let answer_h = (avail_cards_h - transcript_h).max(48.0);
         (answer_h, transcript_h)
     }
+}
+
+#[cfg(windows)]
+fn format_hhmm_time() -> String {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    let st = unsafe { GetLocalTime() };
+    format!("{:02}:{:02}", st.wHour, st.wMinute)
+}
+
+#[cfg(not(windows))]
+fn format_hhmm_time() -> String {
+    "Now".to_string()
 }
 
 #[cfg(windows)]
@@ -3978,16 +4521,27 @@ mod tests {
 
     #[test]
     fn allocates_70_30_split_and_gives_resize_space_primarily_to_answer() {
-        let (ans_def, tr_def) = compute_overlay_card_heights(334.0);
-        assert!(tr_def <= 100.5);
-        assert!((ans_def / 334.0 - 0.70).abs() < 0.02);
-        assert!((tr_def / 334.0 - 0.30).abs() < 0.02);
+        let (ans_def, tr_def) = compute_overlay_card_heights(362.0);
+        assert!(tr_def <= 104.0);
+        assert!((ans_def / 362.0 - 0.72).abs() < 0.03);
+        assert!((tr_def / 362.0 - 0.28).abs() < 0.03);
 
-        let (ans_tall, tr_tall) = compute_overlay_card_heights(534.0);
+        let (ans_tall, tr_tall) = compute_overlay_card_heights(562.0);
         let ans_gain = ans_tall - ans_def;
         let tr_gain = tr_tall - tr_def;
         assert!(ans_gain > tr_gain * 5.0);
-        assert!((ans_tall + tr_tall - 534.0).abs() < 0.01);
+        assert!((ans_tall + tr_tall - 562.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn splits_question_into_compact_phrase_chips() {
+        let chips = split_question_chips(
+            "Walk me through a time you disagreed with your manager.",
+            4,
+            24,
+        );
+        assert_eq!(chips.len(), 4);
+        assert!(chips[0].contains("Walk me through"));
     }
 
     #[test]
@@ -4026,6 +4580,7 @@ mod tests {
             bullets: vec!["Check mid overflow safely.".to_string()],
             model: Some("gemini-3.5-flash-lite".to_string()),
             first_word_ms: Some(420),
+            created_at_label: "20:55".to_string(),
             status: AnswerEntryStatus::Completed,
         }];
 

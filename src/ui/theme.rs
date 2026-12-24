@@ -5,44 +5,48 @@ use eframe::egui::{
     Stroke, Vec2,
 };
 
-// MeetMate — Windows 11 Glass Overlay Color Palette
-pub const WINDOW_BG: Color32 = Color32::from_rgb(0x0B, 0x0F, 0x1A);
-pub const ANSWER_CARD_BG: Color32 = Color32::from_rgb(0x1E, 0x29, 0x3B);
-pub const ANSWER_CARD_BRIGHT_BG: Color32 = Color32::from_rgb(0x21, 0x2D, 0x45);
-pub const TRANSCRIPT_CARD_BG: Color32 = Color32::from_rgb(0x0F, 0x17, 0x2A);
-pub const TRANSCRIPT_CARD_QUIET_BG: Color32 = Color32::from_rgb(0x0C, 0x12, 0x20);
-pub const CARD_BORDER: Color32 = Color32::from_rgb(0x33, 0x41, 0x55);
-pub const PRIMARY_ACCENT: Color32 = Color32::from_rgb(0x63, 0x66, 0xF1);
-pub const BUTTON_HOVER: Color32 = Color32::from_rgb(0x7C, 0x8C, 0xFF);
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF8, 0xFA, 0xFC);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x94, 0xA3, 0xB8);
+// MeetMate — Dark Neutral Glass Design Tokens
+pub const WINDOW_BG: Color32 = Color32::from_rgb(0x16, 0x19, 0x1F);
+pub const TOOLBAR_BG: Color32 = Color32::from_rgb(0x20, 0x24, 0x2B);
+pub const QUESTION_STRIP_BG: Color32 = Color32::from_rgb(0x1C, 0x21, 0x28);
+pub const ANSWER_CARD_BG: Color32 = Color32::from_rgb(0x25, 0x2A, 0x32);
+pub const TRANSCRIPT_CARD_BG: Color32 = Color32::from_rgb(0x1B, 0x20, 0x27);
+pub const CODE_BLOCK_BG: Color32 = Color32::from_rgb(0x15, 0x18, 0x1E);
+pub const CARD_BORDER: Color32 = Color32::from_rgb(0x45, 0x4B, 0x56);
+pub const PRIMARY_ACCENT: Color32 = Color32::from_rgb(0x79, 0x55, 0xF5);
+pub const BUTTON_HOVER: Color32 = Color32::from_rgb(0x91, 0x74, 0xFF);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF7);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xC5, 0xCB, 0xD5);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x92, 0x9B, 0xAA);
 pub const THEM_SPEAKER: Color32 = Color32::from_rgb(0x3B, 0x82, 0xF6);
-pub const ME_SPEAKER: Color32 = Color32::from_rgb(0xA8, 0x55, 0xF7);
-pub const LISTENING_GREEN: Color32 = Color32::from_rgb(0x22, 0xC5, 0x5E);
+pub const ME_SPEAKER: Color32 = Color32::from_rgb(0x8B, 0x5C, 0xF6);
+pub const LISTENING_GREEN: Color32 = Color32::from_rgb(0x35, 0xD9, 0x8A);
 pub const PAUSED_AMBER: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
-pub const ERROR_RED: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
+pub const ERROR_RED: Color32 = Color32::from_rgb(0xEF, 0x33, 0x4D);
 
 // Layout & Geometry Metrics
-pub const WINDOW_RADIUS: u8 = 16;
-pub const CARD_RADIUS: u8 = 14;
-pub const BUTTON_RADIUS: u8 = 8;
+pub const WINDOW_RADIUS: u8 = 18;
+pub const CARD_RADIUS: u8 = 18;
+pub const BUTTON_RADIUS: u8 = 12;
 pub const PILL_RADIUS: u8 = 255;
-pub const OUTER_PADDING: i8 = 16;
-pub const CARD_PADDING: i8 = 12;
+pub const OUTER_PADDING: i8 = 10;
+pub const CARD_PADDING: i8 = 14;
 pub const ANSWER_CARD_PADDING: i8 = 16;
-pub const TRANSCRIPT_CARD_PADDING: i8 = 10;
-pub const SECTION_SPACING: f32 = 12.0;
+pub const TRANSCRIPT_CARD_PADDING: i8 = 14;
+pub const SECTION_SPACING: f32 = 8.0;
 pub const CONTROL_SPACING: f32 = 8.0;
+pub const TOOLBAR_HEIGHT: f32 = 48.0;
+pub const QUESTION_STRIP_HEIGHT: f32 = 44.0;
 
 pub fn with_alpha(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
-/// Load Windows `Segoe UI` static font into egui's proportional fonts.
+/// Load Windows `Segoe UI Variable` (with `Segoe UI` fallback) into egui's proportional fonts.
 pub fn install_windows_fonts(ctx: &egui::Context) {
     let candidates = [
-        r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\SegUIVar.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
     ];
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
@@ -63,21 +67,23 @@ pub fn install_windows_fonts(ctx: &egui::Context) {
     }
 }
 
-/// Configure MeetMate dark-navy glass visuals on an egui context.
+/// Configure MeetMate neutral dark glass visuals on an egui context.
 pub fn configure_glass_visuals(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = Color32::TRANSPARENT;
+    visuals.window_fill = with_alpha(TOOLBAR_BG, 245);
+    visuals.window_stroke = Stroke::new(1.0, CARD_BORDER);
+    visuals.window_corner_radius = CornerRadius::same(BUTTON_RADIUS);
     visuals.panel_fill = Color32::TRANSPARENT;
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.selection.bg_fill = PRIMARY_ACCENT;
     visuals.selection.stroke = Stroke::new(1.0, BUTTON_HOVER);
 
-    visuals.widgets.noninteractive.bg_fill = with_alpha(TRANSCRIPT_CARD_BG, 210);
+    visuals.widgets.noninteractive.bg_fill = with_alpha(TRANSCRIPT_CARD_BG, 225);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, CARD_BORDER);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(BUTTON_RADIUS);
 
-    visuals.widgets.inactive.bg_fill = with_alpha(ANSWER_CARD_BG, 225);
+    visuals.widgets.inactive.bg_fill = with_alpha(TOOLBAR_BG, 225);
     visuals.widgets.inactive.weak_bg_fill = with_alpha(ANSWER_CARD_BG, 225);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, CARD_BORDER);
@@ -99,73 +105,22 @@ pub fn configure_glass_visuals(ctx: &egui::Context) {
 
 #[derive(Clone, Copy)]
 pub enum HeaderIcon {
-    Pause,
-    Play,
     Trash,
-    Export,
     Settings,
-    Minimize,
-    Close,
+    Screenshot,
+    Chat,
+    Move,
+    Expand,
+    Collapse,
+    More,
+    ChevronUp,
+    ChevronDown,
 }
 
-/// Compact 26×26 vector icon button so icons never render as missing Unicode boxes.
-pub fn icon_button(ui: &mut egui::Ui, icon: HeaderIcon, tooltip: &str) -> egui::Response {
-    let size = Vec2::splat(26.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let hovered = resp.hovered();
-    let down = resp.is_pointer_button_down_on();
-
-    if hovered {
-        let fill = if matches!(icon, HeaderIcon::Close) {
-            with_alpha(ERROR_RED, if down { 220 } else { 170 })
-        } else {
-            with_alpha(PRIMARY_ACCENT, if down { 190 } else { 110 })
-        };
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(BUTTON_RADIUS), fill);
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(BUTTON_RADIUS),
-            Stroke::new(
-                1.0,
-                if matches!(icon, HeaderIcon::Close) {
-                    ERROR_RED
-                } else {
-                    BUTTON_HOVER
-                },
-            ),
-            egui::StrokeKind::Inside,
-        );
-    }
-
-    let color = if hovered {
-        Color32::WHITE
-    } else {
-        Color32::from_rgb(0xCB, 0xD5, 0xE1)
-    };
-    let stroke = Stroke::new(1.6, color);
-    let c = rect.center();
-    let p = ui.painter();
-
+/// Paint an outline vector icon centered at `c`.
+pub fn draw_vector_icon(p: &egui::Painter, c: Pos2, icon: HeaderIcon, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
     match icon {
-        HeaderIcon::Pause => {
-            p.line_segment(
-                [Pos2::new(c.x - 3.0, c.y - 5.0), Pos2::new(c.x - 3.0, c.y + 5.0)],
-                Stroke::new(2.0, color),
-            );
-            p.line_segment(
-                [Pos2::new(c.x + 3.0, c.y - 5.0), Pos2::new(c.x + 3.0, c.y + 5.0)],
-                Stroke::new(2.0, color),
-            );
-        }
-        HeaderIcon::Play => {
-            let pts = vec![
-                Pos2::new(c.x - 3.5, c.y - 5.0),
-                Pos2::new(c.x + 5.0, c.y),
-                Pos2::new(c.x - 3.5, c.y + 5.0),
-            ];
-            p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
-        }
         HeaderIcon::Trash => {
             p.line_segment(
                 [Pos2::new(c.x - 5.5, c.y - 3.5), Pos2::new(c.x + 5.5, c.y - 3.5)],
@@ -178,63 +133,142 @@ pub fn icon_button(ui: &mut egui::Ui, icon: HeaderIcon, tooltip: &str) -> egui::
             let body = Rect::from_center_size(Pos2::new(c.x, c.y + 1.5), Vec2::new(8.5, 8.0));
             p.rect_stroke(body, CornerRadius::same(1), stroke, egui::StrokeKind::Middle);
         }
-        HeaderIcon::Export => {
-            // Upward arrow out of tray icon for exporting session.
-            p.line_segment(
-                [Pos2::new(c.x, c.y + 2.0), Pos2::new(c.x, c.y - 5.2)],
-                stroke,
-            );
-            p.line_segment(
-                [Pos2::new(c.x - 3.2, c.y - 2.2), Pos2::new(c.x, c.y - 5.4)],
-                stroke,
-            );
-            p.line_segment(
-                [Pos2::new(c.x + 3.2, c.y - 2.2), Pos2::new(c.x, c.y - 5.4)],
-                stroke,
-            );
-            p.line_segment(
-                [Pos2::new(c.x - 5.0, c.y + 2.2), Pos2::new(c.x - 5.0, c.y + 5.0)],
-                stroke,
-            );
-            p.line_segment(
-                [Pos2::new(c.x - 5.0, c.y + 5.0), Pos2::new(c.x + 5.0, c.y + 5.0)],
-                stroke,
-            );
-            p.line_segment(
-                [Pos2::new(c.x + 5.0, c.y + 5.0), Pos2::new(c.x + 5.0, c.y + 2.2)],
-                stroke,
-            );
-        }
         HeaderIcon::Settings => {
-            p.circle_stroke(c, 3.3, stroke);
+            p.circle_stroke(c, 3.2, stroke);
             for i in 0..6 {
                 let angle = (i as f32) * std::f32::consts::TAU / 6.0;
                 let dir = Vec2::new(angle.cos(), angle.sin());
-                p.line_segment([c + dir * 4.5, c + dir * 6.5], stroke);
+                p.line_segment([c + dir * 4.4, c + dir * 6.4], stroke);
             }
         }
-        HeaderIcon::Minimize => {
+        HeaderIcon::Screenshot => {
+            let frame = Rect::from_center_size(c, Vec2::new(12.0, 9.0));
+            p.rect_stroke(frame, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+            p.circle_stroke(c, 2.2, stroke);
+        }
+        HeaderIcon::Chat => {
+            let bubble = Rect::from_center_size(Pos2::new(c.x, c.y - 0.5), Vec2::new(11.5, 8.5));
+            p.rect_stroke(bubble, CornerRadius::same(3), stroke, egui::StrokeKind::Middle);
             p.line_segment(
-                [Pos2::new(c.x - 5.0, c.y + 2.5), Pos2::new(c.x + 5.0, c.y + 2.5)],
+                [
+                    Pos2::new(c.x - 3.0, c.y + 3.8),
+                    Pos2::new(c.x - 4.2, c.y + 5.8),
+                ],
                 stroke,
             );
         }
-        HeaderIcon::Close => {
+        HeaderIcon::Move => {
+            p.line_segment([Pos2::new(c.x - 5.5, c.y), Pos2::new(c.x + 5.5, c.y)], stroke);
+            p.line_segment([Pos2::new(c.x, c.y - 5.5), Pos2::new(c.x, c.y + 5.5)], stroke);
             p.line_segment(
-                [Pos2::new(c.x - 4.5, c.y - 4.5), Pos2::new(c.x + 4.5, c.y + 4.5)],
+                [Pos2::new(c.x - 2.2, c.y - 3.5), Pos2::new(c.x, c.y - 5.7)],
                 stroke,
             );
             p.line_segment(
-                [Pos2::new(c.x + 4.5, c.y - 4.5), Pos2::new(c.x - 4.5, c.y + 4.5)],
+                [Pos2::new(c.x + 2.2, c.y - 3.5), Pos2::new(c.x, c.y - 5.7)],
+                stroke,
+            );
+            p.line_segment(
+                [Pos2::new(c.x - 2.2, c.y + 3.5), Pos2::new(c.x, c.y + 5.7)],
+                stroke,
+            );
+            p.line_segment(
+                [Pos2::new(c.x + 2.2, c.y + 3.5), Pos2::new(c.x, c.y + 5.7)],
+                stroke,
+            );
+        }
+        HeaderIcon::Expand => {
+            p.line_segment([Pos2::new(c.x - 4.5, c.y + 4.5), Pos2::new(c.x + 4.5, c.y - 4.5)], stroke);
+            p.line_segment([Pos2::new(c.x + 1.0, c.y - 4.5), Pos2::new(c.x + 4.5, c.y - 4.5)], stroke);
+            p.line_segment([Pos2::new(c.x + 4.5, c.y - 1.0), Pos2::new(c.x + 4.5, c.y - 4.5)], stroke);
+            p.line_segment([Pos2::new(c.x - 4.5, c.y + 1.0), Pos2::new(c.x - 4.5, c.y + 4.5)], stroke);
+            p.line_segment([Pos2::new(c.x - 1.0, c.y + 4.5), Pos2::new(c.x - 4.5, c.y + 4.5)], stroke);
+        }
+        HeaderIcon::Collapse => {
+            p.line_segment([Pos2::new(c.x - 5.0, c.y - 5.0), Pos2::new(c.x - 1.2, c.y - 1.2)], stroke);
+            p.line_segment([Pos2::new(c.x + 5.0, c.y + 5.0), Pos2::new(c.x + 1.2, c.y + 1.2)], stroke);
+            p.line_segment([Pos2::new(c.x - 3.8, c.y - 1.2), Pos2::new(c.x - 1.2, c.y - 1.2)], stroke);
+            p.line_segment([Pos2::new(c.x - 1.2, c.y - 3.8), Pos2::new(c.x - 1.2, c.y - 1.2)], stroke);
+            p.line_segment([Pos2::new(c.x + 3.8, c.y + 1.2), Pos2::new(c.x + 1.2, c.y + 1.2)], stroke);
+            p.line_segment([Pos2::new(c.x + 1.2, c.y + 3.8), Pos2::new(c.x + 1.2, c.y + 1.2)], stroke);
+        }
+        HeaderIcon::More => {
+            for dy in [-4.0_f32, 0.0, 4.0] {
+                p.circle_filled(Pos2::new(c.x, c.y + dy), 1.35, color);
+            }
+        }
+        HeaderIcon::ChevronUp => {
+            p.line_segment(
+                [Pos2::new(c.x - 4.5, c.y + 2.0), Pos2::new(c.x, c.y - 2.5)],
+                stroke,
+            );
+            p.line_segment(
+                [Pos2::new(c.x, c.y - 2.5), Pos2::new(c.x + 4.5, c.y + 2.0)],
+                stroke,
+            );
+        }
+        HeaderIcon::ChevronDown => {
+            p.line_segment(
+                [Pos2::new(c.x - 4.5, c.y - 2.0), Pos2::new(c.x, c.y + 2.5)],
+                stroke,
+            );
+            p.line_segment(
+                [Pos2::new(c.x, c.y + 2.5), Pos2::new(c.x + 4.5, c.y - 2.0)],
                 stroke,
             );
         }
     }
+}
 
+/// Compact square icon button for toolbar and panel controls.
+pub fn icon_button(ui: &mut egui::Ui, icon: HeaderIcon, tooltip: &str) -> egui::Response {
+    icon_button_active(ui, icon, false, tooltip)
+}
+
+/// Compact square icon button with optional active highlight state.
+pub fn icon_button_active(
+    ui: &mut egui::Ui,
+    icon: HeaderIcon,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let size = Vec2::splat(30.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = resp.hovered();
+    let down = resp.is_pointer_button_down_on();
+
+    let fill = if hovered {
+        with_alpha(PRIMARY_ACCENT, if down { 200 } else { 115 })
+    } else if active {
+        with_alpha(PRIMARY_ACCENT, 85)
+    } else {
+        with_alpha(ANSWER_CARD_BG, 180)
+    };
+    let border = if hovered || active {
+        BUTTON_HOVER
+    } else {
+        with_alpha(CARD_BORDER, 180)
+    };
+
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(BUTTON_RADIUS), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(BUTTON_RADIUS),
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let color = if hovered || active {
+        Color32::WHITE
+    } else {
+        TEXT_SECONDARY
+    };
+    draw_vector_icon(ui.painter(), rect.center(), icon, color);
     resp.on_hover_text(tooltip)
 }
 
-/// Paint the Copilot audio-wave logo mark in the header.
+/// Paint the MeetMate audio-wave logo mark.
 pub fn paint_brand_icon(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
     let c = rect.center();
@@ -250,56 +284,63 @@ pub fn paint_brand_icon(ui: &mut egui::Ui) {
     }
 }
 
-/// Paint a tiny 4-point sparkle accent icon for Suggested Answer.
+/// Paint an animated amber/green audio waveform badge for the live question strip.
+pub fn paint_question_waveform(ui: &mut egui::Ui, active: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::hover());
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(8),
+        with_alpha(
+            if active { PAUSED_AMBER } else { CARD_BORDER },
+            if active { 28 } else { 45 },
+        ),
+    );
+    let c = rect.center();
+    let p = ui.painter();
+    let t = if active { ui.input(|i| i.time) as f32 } else { 0.0 };
+    let base = [5.0_f32, 11.0, 8.0, 12.0];
+    let color = if active { PAUSED_AMBER } else { TEXT_MUTED };
+    for (idx, b) in base.iter().enumerate() {
+        let anim = if active {
+            ((t * 6.0 + (idx as f32) * 1.4).sin() * 0.5 + 0.5) * 5.0
+        } else {
+            0.0
+        };
+        let h = (b + anim).min(14.0);
+        let x = c.x - 6.0 + (idx as f32) * 4.0;
+        p.line_segment(
+            [Pos2::new(x, c.y - h * 0.5), Pos2::new(x, c.y + h * 0.5)],
+            Stroke::new(2.0, color),
+        );
+    }
+}
+
+/// Paint a small 4-point sparkle accent icon for Suggested Answer.
 pub fn paint_sparkle_icon(ui: &mut egui::Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
     let c = rect.center();
     let p = ui.painter();
     p.line_segment(
-        [Pos2::new(c.x, c.y - 5.5), Pos2::new(c.x, c.y + 5.5)],
+        [Pos2::new(c.x, c.y - 6.0), Pos2::new(c.x, c.y + 6.0)],
         Stroke::new(1.8, color),
     );
     p.line_segment(
-        [Pos2::new(c.x - 5.5, c.y), Pos2::new(c.x + 5.5, c.y)],
+        [Pos2::new(c.x - 6.0, c.y), Pos2::new(c.x + 6.0, c.y)],
         Stroke::new(1.8, color),
     );
+    p.circle_filled(c, 2.0, color);
 }
 
-/// Paint a crisp violet-blue checkmark icon aligned with answer bullet text.
-pub fn paint_check_icon(ui: &mut egui::Ui, row_height: f32, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(14.0, row_height), Sense::hover());
-    let c = rect.center();
-    let p = ui.painter();
-    let stroke = Stroke::new(1.8, color);
-    p.line_segment(
-        [Pos2::new(c.x - 4.2, c.y + 0.3), Pos2::new(c.x - 1.2, c.y + 3.4)],
-        stroke,
-    );
-    p.line_segment(
-        [Pos2::new(c.x - 1.2, c.y + 3.4), Pos2::new(c.x + 4.5, c.y - 3.2)],
-        stroke,
-    );
+/// Paint a crisp violet circular bullet marker aligned with answer bullet text.
+pub fn paint_bullet_dot(ui: &mut egui::Ui, row_height: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(12.0, row_height), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 3.2, color);
 }
 
-/// Paint a tiny chat bubble icon for Transcript.
+/// Paint a tiny chat bubble icon for Transcript & Question headers.
 pub fn paint_chat_icon(ui: &mut egui::Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-    let c = rect.center();
-    let p = ui.painter();
-    let bubble = Rect::from_center_size(Pos2::new(c.x, c.y - 0.5), Vec2::new(11.0, 8.0));
-    p.rect_stroke(
-        bubble,
-        CornerRadius::same(3),
-        Stroke::new(1.4, color),
-        egui::StrokeKind::Middle,
-    );
-    p.line_segment(
-        [
-            Pos2::new(c.x - 3.0, c.y + 3.5),
-            Pos2::new(c.x - 4.2, c.y + 5.6),
-        ],
-        Stroke::new(1.4, color),
-    );
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+    draw_vector_icon(ui.painter(), rect.center(), HeaderIcon::Chat, color);
 }
 
 /// Paint a diagonal resize grip in the bottom-right corner.
@@ -335,7 +376,7 @@ pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     let track_fill = if *on {
         PRIMARY_ACCENT
     } else {
-        Color32::from_rgb(0x33, 0x41, 0x55)
+        Color32::from_rgb(0x45, 0x4B, 0x56)
     };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(PILL_RADIUS), track_fill);
@@ -376,15 +417,185 @@ pub fn segmented_level_meter(ui: &mut egui::Ui, level: f32, active: bool, segmen
     }
 }
 
-/// Primary violet-indigo action button matching `#6366F1` / `#7C8CFF`.
+/// Primary violet action button (`#7955F5` / `#9174FF`).
 pub fn accent_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
-    let btn = egui::Button::new(egui::RichText::new(label).size(12.0).color(Color32::WHITE))
+    let btn = egui::Button::new(egui::RichText::new(label).strong().size(12.5).color(Color32::WHITE))
         .fill(if enabled {
             PRIMARY_ACCENT
         } else {
             with_alpha(CARD_BORDER, 150)
         })
-        .stroke(Stroke::new(1.0, with_alpha(BUTTON_HOVER, 120)))
+        .stroke(Stroke::new(1.0, with_alpha(BUTTON_HOVER, 140)))
         .corner_radius(CornerRadius::same(BUTTON_RADIUS));
     ui.add_enabled(enabled, btn)
+}
+
+/// Gradient violet Answer CTA button matching the reference toolbar.
+pub fn answer_gradient_button(ui: &mut egui::Ui, label: &str, tooltip: &str) -> egui::Response {
+    let font_id = egui::FontId::proportional(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font_id, Color32::WHITE);
+    let width = (galley.size().x + 36.0).max(86.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
+    let hovered = resp.hovered();
+    let down = resp.is_pointer_button_down_on();
+
+    let left_col = if down {
+        Color32::from_rgb(0x63, 0x41, 0xD8)
+    } else if hovered {
+        BUTTON_HOVER
+    } else {
+        PRIMARY_ACCENT
+    };
+    let right_col = if hovered {
+        PRIMARY_ACCENT
+    } else {
+        Color32::from_rgb(0x5E, 0x3D, 0xD6)
+    };
+
+    let mut mesh = egui::Mesh::default();
+    let r = rect;
+    let i0 = mesh.vertices.len() as u32;
+    mesh.colored_vertex(r.left_top(), left_col);
+    mesh.colored_vertex(r.right_top(), right_col);
+    mesh.colored_vertex(r.right_bottom(), right_col);
+    mesh.colored_vertex(r.left_bottom(), left_col);
+    mesh.add_triangle(i0, i0 + 1, i0 + 2);
+    mesh.add_triangle(i0, i0 + 2, i0 + 3);
+
+    // Clip gradient mesh to rounded rect via background + rounded border.
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(BUTTON_RADIUS), left_col);
+    if !down {
+        let inner = rect.shrink(1.0);
+        ui.painter()
+            .rect_filled(inner, CornerRadius::same(BUTTON_RADIUS.saturating_sub(1)), Color32::TRANSPARENT);
+        let mut inner_mesh = egui::Mesh::default();
+        let j0 = inner_mesh.vertices.len() as u32;
+        inner_mesh.colored_vertex(inner.left_top(), left_col);
+        inner_mesh.colored_vertex(inner.right_top(), right_col);
+        inner_mesh.colored_vertex(inner.right_bottom(), right_col);
+        inner_mesh.colored_vertex(inner.left_bottom(), left_col);
+        inner_mesh.add_triangle(j0, j0 + 1, j0 + 2);
+        inner_mesh.add_triangle(j0, j0 + 2, j0 + 3);
+        ui.painter().add(egui::Shape::mesh(inner_mesh));
+    }
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(BUTTON_RADIUS),
+        Stroke::new(1.0, with_alpha(BUTTON_HOVER, 190)),
+        egui::StrokeKind::Inside,
+    );
+
+    // Paper-plane / send icon on the left
+    let ic = Pos2::new(rect.left() + 14.0, rect.center().y);
+    let plane = vec![
+        Pos2::new(ic.x - 5.0, ic.y - 3.5),
+        Pos2::new(ic.x + 5.5, ic.y),
+        Pos2::new(ic.x - 5.0, ic.y + 3.5),
+        Pos2::new(ic.x - 2.2, ic.y),
+    ];
+    ui.painter()
+        .add(egui::Shape::convex_polygon(plane, Color32::WHITE, Stroke::NONE));
+
+    let text_pos = Pos2::new(
+        rect.left() + 24.0,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(text_pos, galley, Color32::WHITE);
+
+    resp.on_hover_text(tooltip)
+}
+
+/// Compact pill button with outline icon + text label used inside the floating toolbar.
+pub fn toolbar_pill_button(
+    ui: &mut egui::Ui,
+    icon: HeaderIcon,
+    label: Option<&str>,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let icon_only = label.is_none();
+    let (galley_opt, w) = match label {
+        Some(txt) => {
+            let g = ui.painter().layout_no_wrap(
+                txt.to_string(),
+                egui::FontId::proportional(12.0),
+                TEXT_PRIMARY,
+            );
+            let w = g.size().x + 30.0;
+            (Some(g), w)
+        }
+        None => (None, 32.0),
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
+    let hovered = resp.hovered();
+    let down = resp.is_pointer_button_down_on();
+
+    let fill = if down {
+        with_alpha(PRIMARY_ACCENT, 140)
+    } else if hovered {
+        with_alpha(CARD_BORDER, 160)
+    } else if active {
+        with_alpha(PRIMARY_ACCENT, 75)
+    } else {
+        with_alpha(ANSWER_CARD_BG, 210)
+    };
+    let border = if active || hovered {
+        BUTTON_HOVER
+    } else {
+        CARD_BORDER
+    };
+
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(BUTTON_RADIUS), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(BUTTON_RADIUS),
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let fg = if active || hovered {
+        Color32::WHITE
+    } else {
+        TEXT_SECONDARY
+    };
+    let ic = if icon_only {
+        rect.center()
+    } else {
+        Pos2::new(rect.left() + 13.0, rect.center().y)
+    };
+    draw_vector_icon(ui.painter(), ic, icon, fg);
+
+    if let Some(galley) = galley_opt {
+        let pos = Pos2::new(rect.left() + 23.0, rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(pos, galley, fg);
+    }
+    resp.on_hover_text(tooltip)
+}
+
+/// Red danger button ("End") matching `#EF334D`.
+pub fn end_danger_button(ui: &mut egui::Ui, label: &str, tooltip: &str) -> egui::Response {
+    let g = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(12.0),
+        Color32::WHITE,
+    );
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new((g.size().x + 22.0).max(46.0), 32.0), Sense::click());
+    let hovered = resp.hovered();
+    let down = resp.is_pointer_button_down_on();
+    let fill = if down {
+        Color32::from_rgb(0xC9, 0x20, 0x39)
+    } else if hovered {
+        Color32::from_rgb(0xFF, 0x45, 0x5E)
+    } else {
+        ERROR_RED
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(BUTTON_RADIUS), fill);
+    let pos = rect.center() - g.size() * 0.5;
+    ui.painter().galley(pos, g, Color32::WHITE);
+    resp.on_hover_text(tooltip)
 }
