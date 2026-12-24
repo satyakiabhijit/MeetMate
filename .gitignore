@@ -1,0 +1,7 @@
+/target/
+/debug_wav/
+/installer/Output/
+/models/*.onnx
+/smoke_*.txt
+*.wav
+*.log

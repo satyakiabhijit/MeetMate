@@ -1,0 +1,31 @@
+[package]
+name = "meeting-copilot"
+version = "0.1.0"
+edition = "2024"
+description = "Windows desktop Meeting Copilot overlay excluded from screen capture"
+
+[dependencies]
+base64 = "0.23.1"
+cpal = "0.18.2"
+eframe = { version = "0.38.1", features = ["glow"] }
+futures-util = "0.3"
+keyring = { version = "3.6.3", features = ["windows-native"] }
+raw-window-handle = "0.6.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["charset", "http2", "json", "native-tls", "stream", "system-proxy"] }
+rubato = "5.1.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sherpa-onnx = "2.0.4"
+tokio = { version = "1.55", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { version = "0.30.0", features = ["native-tls"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

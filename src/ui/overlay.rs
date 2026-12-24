@@ -1,0 +1,3196 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, CentralPanel, Color32, CornerRadius, CursorIcon, Frame, Margin, Pos2, Rect,
+    ResizeDirection, RichText, Sense, Stroke, ViewportCommand, ViewportId, WindowLevel,
+};
+use tokio::sync::mpsc;
+
+use crate::audio::{
+    AudioChunk, AudioCommand, AudioEvent, AudioHandle, AudioSource, AudioStreamStatus,
+    HeadphoneStatus, StreamState, classify_output_device_headphone_status,
+};
+use crate::brain;
+use crate::brain::answer::{AnswerCommand, AnswerConfig, AnswerEvent, AnswerHandle};
+use crate::brain::llm::{ModelInfo, default_models};
+use crate::brain::speaker::{
+    MAX_CONFIDENCE_THRESHOLD, MIN_CONFIDENCE_THRESHOLD, SpeakerCommand, SpeakerEngineState,
+    SpeakerEvent, SpeakerHandle, ThemSpeakerLabel,
+};
+use crate::brain::transcript::{Speaker, TranscriptStore};
+use crate::config::{AnswerProvider, AppConfig, HotkeyAction};
+use crate::platform;
+use crate::platform::capture_guard::{CaptureGuardStatus, EXPECTED_AFFINITY};
+use crate::platform::credentials::{self, ApiKeySlot};
+use crate::platform::hotkeys::{HotkeyListener, HotkeyRegistrationStatus};
+use crate::platform::updater::{self, CURRENT_VERSION, UpdateCheckOutcome, UpdateStatus};
+use crate::stt::gemini_live::GeminiLiveSttProvider;
+use crate::stt::{SttCommand, SttConfig, SttConnectionState, SttEvent, SttHandle};
+use crate::ui::theme::{
+    ANSWER_CARD_BG, BUTTON_HOVER, BUTTON_RADIUS, CARD_BORDER, CARD_PADDING, CARD_RADIUS,
+    CONTROL_SPACING, ERROR_RED, HeaderIcon, LISTENING_GREEN, ME_SPEAKER, OUTER_PADDING,
+    PAUSED_AMBER, PILL_RADIUS, PRIMARY_ACCENT, SECTION_SPACING, TEXT_MUTED, TEXT_PRIMARY,
+    THEM_SPEAKER, TRANSCRIPT_CARD_BG, WINDOW_BG, WINDOW_RADIUS, accent_button,
+    configure_glass_visuals, icon_button, install_windows_fonts, paint_brand_icon,
+    paint_resize_grip, paint_sparkle_icon, segmented_level_meter, toggle_switch, with_alpha,
+};
+
+const RESIZE_BORDER: f32 = 5.0;
+const RESIZE_CORNER: f32 = 10.0;
+const AFFINITY_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
+const PAUSE_TRIGGER_SILENCE: Duration = Duration::from_millis(900);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AnswerEntryStatus {
+    Streaming,
+    Completed,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+struct AnswerEntry {
+    request_id: u64,
+    question: String,
+    raw_text: String,
+    summary: Option<String>,
+    bullets: Vec<String>,
+    model: Option<String>,
+    first_word_ms: Option<u64>,
+    status: AnswerEntryStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    AiContext,
+    Audio,
+    General,
+}
+
+struct SettingsBridge {
+    settings_tab: SettingsTab,
+    overlay_opacity: f32,
+    font_size: f32,
+    exclude_from_capture: bool,
+    gemini_key_draft: String,
+    show_gemini_key: bool,
+    groq_key_draft: String,
+    show_groq_key: bool,
+    language_draft: String,
+    answer_provider: AnswerProvider,
+    google_primary_model: String,
+    google_backup_model: String,
+    groq_primary_model: String,
+    groq_backup_model: String,
+    context_notes_draft: String,
+    google_models: Vec<ModelInfo>,
+    groq_models: Vec<ModelInfo>,
+    models_status: String,
+    apply_ai_requested: bool,
+    test_gemini_requested: bool,
+    test_groq_requested: bool,
+    test_answer_requested: bool,
+    gemini_testing: bool,
+    groq_testing: bool,
+    answer_testing: bool,
+    gemini_test_status: Option<Result<String, String>>,
+    groq_test_status: Option<Result<String, String>>,
+    answer_test_status: Option<Result<String, String>>,
+    refresh_models_requested: bool,
+    close_requested: bool,
+    start_wav_requested: bool,
+    add_sample_requested: bool,
+    paused: bool,
+    them_status: AudioStreamStatus,
+    me_status: AudioStreamStatus,
+    them_stt_state: SttConnectionState,
+    me_stt_state: SttConnectionState,
+    stt_model: String,
+    wav_remaining_secs: Option<f32>,
+    last_wav_paths: Option<(String, String)>,
+    speaker_confidence_threshold: f32,
+    headphones_override_confirmed: bool,
+    speaker_engine_state: SpeakerEngineState,
+    known_speakers: Vec<(usize, String)>,
+    rename_requests: Vec<(usize, String)>,
+    reset_speakers_requested: bool,
+    echo_suppressed_count: usize,
+    update_status: UpdateStatus,
+    check_update_requested: bool,
+    one_click_update_requested: bool,
+    capture_status: CaptureGuardStatus,
+    hotkey_statuses: Vec<HotkeyRegistrationStatus>,
+}
+
+pub struct OverlayApp {
+    config: AppConfig,
+    tokio_handle: tokio::runtime::Handle,
+    repaint_cb: Arc<dyn Fn() + Send + Sync>,
+    gemini_api_key: String,
+    groq_api_key: String,
+    root_hwnd: Option<isize>,
+    visible: bool,
+    paused: bool,
+    paused_flag: Arc<AtomicBool>,
+    show_settings: bool,
+    exclude_from_capture: bool,
+    capture_status: CaptureGuardStatus,
+    last_affinity_check: Instant,
+    needs_affinity_recheck: bool,
+    hotkey_rx: mpsc::Receiver<HotkeyAction>,
+    _hotkey_listener: HotkeyListener,
+    hotkey_statuses: Vec<HotkeyRegistrationStatus>,
+    audio_handle: AudioHandle,
+    stt_handle: SttHandle,
+    answer_handle: AnswerHandle,
+    speaker_handle: SpeakerHandle,
+    speaker_engine_state: SpeakerEngineState,
+    update_tx: mpsc::Sender<UpdateStatus>,
+    update_rx: mpsc::Receiver<UpdateStatus>,
+    update_status: UpdateStatus,
+    active_them_start_sample: Option<u64>,
+    editing_turn_id: Option<u64>,
+    inline_rename_draft: String,
+    them_status: AudioStreamStatus,
+    me_status: AudioStreamStatus,
+    them_stt_state: SttConnectionState,
+    me_stt_state: SttConnectionState,
+    wav_remaining_secs: Option<f32>,
+    last_wav_paths: Option<(String, String)>,
+    transcript_store: TranscriptStore,
+    recent_questions: Vec<(String, Instant)>,
+    answer_history: Vec<AnswerEntry>,
+    active_answer_idx: usize,
+    google_models: Vec<ModelInfo>,
+    groq_models: Vec<ModelInfo>,
+    models_status: String,
+    transient_notice: Option<String>,
+    settings_bridge: Arc<Mutex<SettingsBridge>>,
+}
+
+impl OverlayApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        config: AppConfig,
+        tokio_handle: tokio::runtime::Handle,
+        hotkey_tx: mpsc::Sender<HotkeyAction>,
+        hotkey_rx: mpsc::Receiver<HotkeyAction>,
+    ) -> Self {
+        install_windows_fonts(&cc.egui_ctx);
+        configure_glass_visuals(&cc.egui_ctx);
+
+        let root_hwnd = match platform::extract_hwnd(cc) {
+            Ok(hwnd) => {
+                tracing::info!(hwnd = format_args!("0x{hwnd:X}"), "Captured root HWND");
+                Some(hwnd)
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "Failed to extract root HWND on startup");
+                None
+            }
+        };
+
+        let known = root_hwnd
+            .map(|h| vec![(h, "Main Overlay".to_string())])
+            .unwrap_or_default();
+        let capture_status = platform::capture_guard::enforce_and_verify(&known);
+        if capture_status.all_protected {
+            tracing::info!("WDA_EXCLUDEFROMCAPTURE applied and verified on startup");
+        } else {
+            tracing::error!(
+                summary = ?capture_status.failure_summary,
+                "Capture exclusion verification failed on startup"
+            );
+        }
+
+        let hotkey_listener =
+            HotkeyListener::start(config.hotkeys.clone(), hotkey_tx, cc.egui_ctx.clone());
+        let hotkey_statuses = hotkey_listener.statuses.clone();
+
+        let paused_flag = Arc::new(AtomicBool::new(false));
+        let repaint_ctx = cc.egui_ctx.clone();
+        let repaint_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            repaint_ctx.request_repaint();
+        });
+
+        let (them_stt_tx, them_stt_rx) = mpsc::channel::<AudioChunk>(64);
+        let (me_stt_tx, me_stt_rx) = mpsc::channel::<AudioChunk>(64);
+        let (them_speaker_tx, them_speaker_rx) = mpsc::channel::<AudioChunk>(128);
+
+        let speaker_handle = SpeakerHandle::start(them_speaker_rx, Arc::clone(&repaint_cb));
+
+        let audio_handle = AudioHandle::start(
+            &tokio_handle,
+            Arc::clone(&paused_flag),
+            them_stt_tx,
+            me_stt_tx,
+            them_speaker_tx,
+            Arc::clone(&repaint_cb),
+        );
+
+        let gemini_api_key =
+            credentials::load_api_key(ApiKeySlot::Gemini, &["GEMINI_API_KEY", "GOOGLE_API_KEY"]);
+        let groq_api_key = credentials::load_api_key(ApiKeySlot::Groq, &["GROQ_API_KEY"]);
+
+        let initial_stt_cfg = if gemini_api_key.trim().is_empty() {
+            None
+        } else {
+            Some(SttConfig {
+                api_key: gemini_api_key.clone(),
+                model: config.stt_model.clone(),
+                language_code: Some(config.language_code.clone()),
+            })
+        };
+
+        let stt_handle = SttHandle::start(
+            &tokio_handle,
+            Arc::new(GeminiLiveSttProvider),
+            initial_stt_cfg,
+            them_stt_rx,
+            me_stt_rx,
+            Arc::clone(&repaint_cb),
+        );
+
+        let answer_handle = AnswerHandle::start(
+            &tokio_handle,
+            AnswerConfig {
+                provider: config.answer_provider,
+                gemini_api_key: gemini_api_key.clone(),
+                groq_api_key: groq_api_key.clone(),
+                google_primary_model: config.google_primary_model.clone(),
+                google_backup_model: config.google_backup_model.clone(),
+                groq_primary_model: config.groq_primary_model.clone(),
+                groq_backup_model: config.groq_backup_model.clone(),
+                context_notes: config.context_notes.clone(),
+            },
+            Arc::clone(&repaint_cb),
+        );
+
+        let initial_stt_state = if gemini_api_key.trim().is_empty() {
+            SttConnectionState::NoApiKey
+        } else {
+            SttConnectionState::Connecting
+        };
+
+        let them_status = AudioStreamStatus::initial(AudioSource::Them);
+        let me_status = AudioStreamStatus::initial(AudioSource::Me);
+        let google_models = default_models(AnswerProvider::Google);
+        let groq_models = default_models(AnswerProvider::Groq);
+        let models_status = "Ready (free models)".to_string();
+
+        let initial_speaker_engine = SpeakerEngineState::InitError("Initializing...".to_string());
+        let (update_tx, update_rx) = mpsc::channel::<UpdateStatus>(16);
+        let initial_update_status = UpdateStatus::Idle;
+        spawn_update_check(
+            &tokio_handle,
+            update_tx.clone(),
+            Arc::clone(&repaint_cb),
+            false,
+        );
+
+        let settings_bridge = Arc::new(Mutex::new(SettingsBridge {
+            settings_tab: SettingsTab::AiContext,
+            overlay_opacity: config.overlay_opacity,
+            font_size: config.font_size,
+            exclude_from_capture: true,
+            gemini_key_draft: gemini_api_key.clone(),
+            show_gemini_key: false,
+            groq_key_draft: groq_api_key.clone(),
+            show_groq_key: false,
+            language_draft: config.language_code.clone(),
+            answer_provider: config.answer_provider,
+            google_primary_model: config.google_primary_model.clone(),
+            google_backup_model: config.google_backup_model.clone(),
+            groq_primary_model: config.groq_primary_model.clone(),
+            groq_backup_model: config.groq_backup_model.clone(),
+            context_notes_draft: config.context_notes.clone(),
+            google_models: google_models.clone(),
+            groq_models: groq_models.clone(),
+            models_status: models_status.clone(),
+            apply_ai_requested: false,
+            test_gemini_requested: false,
+            test_groq_requested: false,
+            test_answer_requested: false,
+            gemini_testing: false,
+            groq_testing: false,
+            answer_testing: false,
+            gemini_test_status: None,
+            groq_test_status: None,
+            answer_test_status: None,
+            refresh_models_requested: false,
+            close_requested: false,
+            start_wav_requested: false,
+            add_sample_requested: false,
+            paused: false,
+            them_status: them_status.clone(),
+            me_status: me_status.clone(),
+            them_stt_state: initial_stt_state.clone(),
+            me_stt_state: initial_stt_state.clone(),
+            stt_model: config.stt_model.clone(),
+            wav_remaining_secs: None,
+            last_wav_paths: None,
+            speaker_confidence_threshold: config.speaker_confidence_threshold,
+            headphones_override_confirmed: config.headphones_override_confirmed,
+            speaker_engine_state: initial_speaker_engine.clone(),
+            known_speakers: Vec::new(),
+            rename_requests: Vec::new(),
+            reset_speakers_requested: false,
+            echo_suppressed_count: 0,
+            update_status: initial_update_status.clone(),
+            check_update_requested: false,
+            one_click_update_requested: false,
+            capture_status: capture_status.clone(),
+            hotkey_statuses: hotkey_statuses.clone(),
+        }));
+
+        Self {
+            config,
+            tokio_handle,
+            repaint_cb,
+            gemini_api_key,
+            groq_api_key,
+            root_hwnd,
+            visible: true,
+            paused: false,
+            paused_flag,
+            show_settings: false,
+            exclude_from_capture: true,
+            capture_status,
+            last_affinity_check: Instant::now(),
+            needs_affinity_recheck: true,
+            hotkey_rx,
+            _hotkey_listener: hotkey_listener,
+            hotkey_statuses,
+            audio_handle,
+            stt_handle,
+            answer_handle,
+            speaker_handle,
+            speaker_engine_state: initial_speaker_engine,
+            update_tx,
+            update_rx,
+            update_status: initial_update_status,
+            active_them_start_sample: None,
+            editing_turn_id: None,
+            inline_rename_draft: String::new(),
+            them_status,
+            me_status,
+            them_stt_state: initial_stt_state.clone(),
+            me_stt_state: initial_stt_state,
+            wav_remaining_secs: None,
+            last_wav_paths: None,
+            transcript_store: TranscriptStore::new(),
+            recent_questions: Vec::new(),
+            answer_history: Vec::new(),
+            active_answer_idx: 0,
+            google_models,
+            groq_models,
+            models_status,
+            transient_notice: None,
+            settings_bridge,
+        }
+    }
+
+    fn refresh_capture_guard(&mut self, frame: &eframe::Frame) {
+        if self.root_hwnd.is_none()
+            && let Ok(hwnd) = platform::extract_hwnd(frame)
+        {
+            self.root_hwnd = Some(hwnd);
+        }
+
+        let known = self
+            .root_hwnd
+            .map(|h| vec![(h, "Main Overlay".to_string())])
+            .unwrap_or_default();
+        let status =
+            platform::capture_guard::set_capture_exclusion(&known, self.exclude_from_capture);
+
+        if !status.all_protected && self.capture_status.all_protected {
+            tracing::warn!(
+                exclusion_enabled = self.exclude_from_capture,
+                summary = ?status.failure_summary,
+                "Overlay is not capture-excluded"
+            );
+        }
+        self.capture_status = status;
+        self.last_affinity_check = Instant::now();
+        self.needs_affinity_recheck = false;
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        self.paused_flag.store(paused, Ordering::Release);
+        tracing::info!(paused = self.paused, "Toggled pause state");
+    }
+
+    fn process_hotkeys(&mut self, ctx: &egui::Context) {
+        while let Ok(action) = self.hotkey_rx.try_recv() {
+            match action {
+                HotkeyAction::ToggleVisibility => {
+                    self.visible = !self.visible;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(self.visible));
+                    if self.visible {
+                        self.needs_affinity_recheck = true;
+                    } else {
+                        self.show_settings = false;
+                    }
+                    tracing::info!(visible = self.visible, "Toggled overlay visibility");
+                }
+                HotkeyAction::TogglePause => {
+                    self.set_paused(!self.paused);
+                }
+                HotkeyAction::Clear => {
+                    self.clear_content();
+                }
+                HotkeyAction::AnswerNow => {
+                    self.trigger_answer_now();
+                }
+                HotkeyAction::PrevAnswer => {
+                    self.prev_answer();
+                }
+                HotkeyAction::NextAnswer => {
+                    self.next_answer();
+                }
+                HotkeyAction::CopyAnswer => {
+                    self.copy_current_answer(ctx);
+                }
+            }
+        }
+    }
+
+    fn trigger_answer_now(&mut self) {
+        if let Some(line) = self.transcript_store.latest_them_line() {
+            self.trigger_answer(line, true);
+        } else {
+            self.transient_notice = Some("No 'Them' line available to answer".to_string());
+        }
+    }
+
+    fn trigger_answer(&mut self, question: String, force: bool) {
+        let trimmed = question.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        self.recent_questions
+            .retain(|(_, ts)| now.saturating_duration_since(*ts) <= brain::detector::DUPLICATE_WINDOW);
+
+        if !force && brain::detector::is_duplicate_question(&trimmed, &self.recent_questions, now) {
+            tracing::debug!("Ignored repeated question");
+            return;
+        }
+
+        self.recent_questions
+            .push((brain::detector::normalize_question(&trimmed), now));
+
+        let transcript_2min = self.transcript_store.recent_two_minutes(now);
+        let _ = self.answer_handle.cmd_tx.try_send(AnswerCommand::Ask {
+            question: trimmed,
+            transcript_2min,
+        });
+    }
+
+    fn prev_answer(&mut self) {
+        if !self.answer_history.is_empty() && self.active_answer_idx > 0 {
+            self.active_answer_idx -= 1;
+        }
+    }
+
+    fn next_answer(&mut self) {
+        if self.active_answer_idx + 1 < self.answer_history.len() {
+            self.active_answer_idx += 1;
+        }
+    }
+
+    fn copy_current_answer(&mut self, ctx: &egui::Context) {
+        if let Some(entry) = self.answer_history.get(self.active_answer_idx) {
+            let mut body = format!("Q: {}\n\n", entry.question);
+            if let Some(summary) = &entry.summary {
+                body.push_str(summary);
+                body.push('\n');
+            }
+            for b in &entry.bullets {
+                body.push_str(&format!("- {b}\n"));
+            }
+            ctx.copy_text(body.trim_end().to_string());
+            self.transient_notice = Some("Copied answer to clipboard".to_string());
+        }
+    }
+
+    fn process_audio_events(&mut self) {
+        while let Ok(event) = self.audio_handle.event_rx.try_recv() {
+            match event {
+                AudioEvent::StreamStatus(st) => match st.source {
+                    AudioSource::Them => self.them_status = st,
+                    AudioSource::Me => self.me_status = st,
+                },
+                AudioEvent::WavProgress { remaining_secs } => {
+                    self.wav_remaining_secs = Some(remaining_secs);
+                    self.transient_notice = Some(format!("Saving 10s WAV ({remaining_secs:.1}s)..."));
+                }
+                AudioEvent::WavSaved {
+                    them_path,
+                    me_path,
+                    them_samples,
+                    me_samples,
+                } => {
+                    self.wav_remaining_secs = None;
+                    self.last_wav_paths = Some((them_path, me_path));
+                    self.transient_notice = Some(format!(
+                        "Saved 10s WAV ({them_samples} / {me_samples} samples)"
+                    ));
+                }
+                AudioEvent::WavError(err) => {
+                    self.wav_remaining_secs = None;
+                    self.transient_notice = Some(err);
+                }
+            }
+        }
+    }
+
+    fn process_stt_events(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        self.transcript_store.prune(now);
+
+        while let Ok(event) = self.stt_handle.event_rx.try_recv() {
+            match event {
+                SttEvent::Status { source, state } => match source {
+                    AudioSource::Them => self.them_stt_state = state,
+                    AudioSource::Me => self.me_stt_state = state,
+                },
+                SttEvent::Interim { source, text } => {
+                    let speaker = Speaker::from(source);
+                    if speaker == Speaker::Them && self.active_them_start_sample.is_none() {
+                        self.active_them_start_sample =
+                            Some(self.audio_handle.them_sample_count().saturating_sub(16_000));
+                    }
+                    self.transcript_store
+                        .apply_interim(speaker, text, Instant::now());
+                }
+                SttEvent::Final {
+                    source,
+                    text,
+                    end_of_speech_delay_ms,
+                } => {
+                    let speaker = Speaker::from(source);
+                    if let Some((turn_id, final_text)) =
+                        self.transcript_store
+                            .apply_final(speaker, text, Instant::now())
+                    {
+                        if let Some(ms) = end_of_speech_delay_ms {
+                            self.transient_notice =
+                                Some(format!("{} final ({ms} ms)", source.label()));
+                        }
+                        if speaker == Speaker::Them {
+                            let end_sample = self.audio_handle.them_sample_count();
+                            let start_sample = self
+                                .active_them_start_sample
+                                .take()
+                                .unwrap_or_else(|| end_sample.saturating_sub(56_000));
+                            // Identify local speaker asynchronously without delaying live text or answers.
+                            let _ = self.speaker_handle.cmd_tx.try_send(
+                                SpeakerCommand::IdentifyTurn {
+                                    turn_id,
+                                    start_sample,
+                                    end_sample,
+                                    threshold: self.config.speaker_confidence_threshold,
+                                },
+                            );
+
+                            if brain::detector::is_question(&final_text) {
+                                self.trigger_answer(final_text, false);
+                            }
+                        }
+                    } else if speaker == Speaker::Them {
+                        self.active_them_start_sample = None;
+                    }
+                }
+                SttEvent::SessionRotated { source } => {
+                    self.transient_notice =
+                        Some(format!("{} session rotated seamlessly", source.label()));
+                }
+                SttEvent::TestResult(res) => {
+                    if let Ok(mut bridge) = self.settings_bridge.lock() {
+                        bridge.gemini_testing = false;
+                        bridge.gemini_test_status = Some(match res {
+                            Ok((model, ms)) => {
+                                Ok(format!("Connected to {model} ({ms} ms)"))
+                            }
+                            Err(err) => Err(err),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Trigger on "Them" speaker pause without waiting for the next line.
+        if !self.paused
+            && let Some(interim) = self.transcript_store.active_them_interim().cloned()
+            && brain::detector::is_question(&interim.text)
+        {
+            let audio_silent = self
+                .audio_handle
+                .them_silence_elapsed()
+                .is_some_and(|d| d >= PAUSE_TRIGGER_SILENCE);
+            let text_stalled = now.saturating_duration_since(interim.timestamp) >= PAUSE_TRIGGER_SILENCE;
+            if audio_silent || text_stalled {
+                self.trigger_answer(interim.text, false);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+    }
+
+    fn process_answer_events(&mut self) {
+        while let Ok(event) = self.answer_handle.event_rx.try_recv() {
+            match event {
+                AnswerEvent::ModelsLoaded { provider, models } => {
+                    if !models.is_empty() {
+                        match provider {
+                            AnswerProvider::Google => {
+                                if !models.iter().any(|m| m.id == self.config.google_primary_model) {
+                                    self.config.google_primary_model = models[0].id.clone();
+                                }
+                                if !models.iter().any(|m| m.id == self.config.google_backup_model)
+                                    || self.config.google_backup_model
+                                        == self.config.google_primary_model
+                                {
+                                    let backup = models
+                                        .iter()
+                                        .find(|m| m.id != self.config.google_primary_model)
+                                        .unwrap_or(&models[0]);
+                                    self.config.google_backup_model = backup.id.clone();
+                                }
+                                self.google_models = models;
+                            }
+                            AnswerProvider::Groq => {
+                                if !models.iter().any(|m| m.id == self.config.groq_primary_model) {
+                                    self.config.groq_primary_model = models[0].id.clone();
+                                }
+                                if !models.iter().any(|m| m.id == self.config.groq_backup_model)
+                                    || self.config.groq_backup_model
+                                        == self.config.groq_primary_model
+                                {
+                                    let backup = models
+                                        .iter()
+                                        .find(|m| m.id != self.config.groq_primary_model)
+                                        .unwrap_or(&models[0]);
+                                    self.config.groq_backup_model = backup.id.clone();
+                                }
+                                self.groq_models = models;
+                            }
+                        }
+                        if let Ok(mut bridge) = self.settings_bridge.lock() {
+                            bridge.google_primary_model = self.config.google_primary_model.clone();
+                            bridge.google_backup_model = self.config.google_backup_model.clone();
+                            bridge.groq_primary_model = self.config.groq_primary_model.clone();
+                            bridge.groq_backup_model = self.config.groq_backup_model.clone();
+                        }
+                        self.push_answer_config();
+                    }
+                    self.models_status = format!(
+                        "{} Google • {} Groq",
+                        self.google_models.len(),
+                        self.groq_models.len()
+                    );
+                }
+                AnswerEvent::ModelsLoadError { provider, error } => {
+                    self.models_status = format!("{} models: {error}", provider.label());
+                }
+                AnswerEvent::TestResult { provider, result } => {
+                    if let Ok(mut bridge) = self.settings_bridge.lock() {
+                        let formatted = match result {
+                            Ok((summary, ms)) => Ok(format!("{summary} ({ms} ms)")),
+                            Err(err) => Err(err),
+                        };
+                        if provider == AnswerProvider::Groq {
+                            bridge.groq_testing = false;
+                            bridge.groq_test_status = Some(formatted.clone());
+                        }
+                        if bridge.answer_testing {
+                            bridge.answer_testing = false;
+                            bridge.answer_test_status = Some(formatted);
+                        }
+                    }
+                }
+                AnswerEvent::Started {
+                    request_id,
+                    question,
+                } => {
+                    self.answer_history.push(AnswerEntry {
+                        request_id,
+                        question,
+                        raw_text: String::new(),
+                        summary: None,
+                        bullets: Vec::new(),
+                        model: None,
+                        first_word_ms: None,
+                        status: AnswerEntryStatus::Streaming,
+                    });
+                    if self.answer_history.len() > 30 {
+                        self.answer_history.remove(0);
+                    }
+                    self.active_answer_idx = self.answer_history.len().saturating_sub(1);
+                }
+                AnswerEvent::Delta {
+                    request_id,
+                    model,
+                    first_word_ms,
+                    text,
+                } => {
+                    if let Some(entry) = self
+                        .answer_history
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.request_id == request_id)
+                    {
+                        entry.model = Some(model);
+                        entry.first_word_ms = Some(first_word_ms);
+                        entry.raw_text.push_str(&text);
+                        let parsed = brain::answer::parse_structured_answer(&entry.raw_text);
+                        entry.summary = parsed.summary;
+                        entry.bullets = parsed.bullets;
+                    }
+                }
+                AnswerEvent::Completed {
+                    request_id,
+                    model,
+                    first_word_ms,
+                } => {
+                    if let Some(entry) = self
+                        .answer_history
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.request_id == request_id)
+                    {
+                        entry.model = Some(model);
+                        entry.first_word_ms = Some(first_word_ms);
+                        let parsed = brain::answer::parse_structured_answer(&entry.raw_text);
+                        entry.summary = parsed.summary;
+                        entry.bullets = parsed.bullets;
+                        entry.status = AnswerEntryStatus::Completed;
+                    }
+                }
+                AnswerEvent::ModelFailover {
+                    request_id,
+                    failed_model,
+                    reason,
+                    next_model,
+                } => {
+                    self.transient_notice = Some(format!(
+                        "{failed_model} failed ({reason}) -> trying {next_model}"
+                    ));
+                    if let Some(entry) = self
+                        .answer_history
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.request_id == request_id)
+                    {
+                        entry.model = Some(format!("Retrying {next_model}..."));
+                    }
+                }
+                AnswerEvent::Failed { request_id, error }
+                | AnswerEvent::AuthError { request_id, error } => {
+                    if let Some(entry) = self
+                        .answer_history
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.request_id == request_id)
+                    {
+                        entry.status = AnswerEntryStatus::Failed(error);
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_listening(&self) -> bool {
+        !self.paused
+            && (self.them_status.state == StreamState::Listening
+                || self.me_status.state == StreamState::Listening)
+    }
+
+    fn stt_warning_banner(&self) -> Option<(String, bool)> {
+        for (label, state) in [
+            ("Them", &self.them_stt_state),
+            ("Me", &self.me_stt_state),
+        ] {
+            if let SttConnectionState::AuthError(msg) = state {
+                return Some((
+                    format!("{label} STT auth error — check Gemini API key in Settings ({msg})"),
+                    true,
+                ));
+            }
+        }
+        for (label, state) in [
+            ("Them", &self.them_stt_state),
+            ("Me", &self.me_stt_state),
+        ] {
+            if let SttConnectionState::RateLimited(msg) = state {
+                return Some((format!("{label} STT rate limit hit — {msg}"), false));
+            }
+        }
+        None
+    }
+
+    fn process_speaker_events(&mut self) {
+        while let Ok(event) = self.speaker_handle.event_rx.try_recv() {
+            match event {
+                SpeakerEvent::EngineStatus(state) => {
+                    self.speaker_engine_state = state;
+                }
+                SpeakerEvent::TurnIdentified { turn_id, label } => {
+                    self.transcript_store.apply_speaker_label(turn_id, label);
+                }
+            }
+        }
+    }
+
+    fn process_update_events(&mut self, ctx: &egui::Context) {
+        while let Ok(st) = self.update_rx.try_recv() {
+            let should_exit = matches!(st, UpdateStatus::Installing(_));
+            self.update_status = st;
+            if should_exit {
+                let _ = self
+                    .speaker_handle
+                    .cmd_tx
+                    .try_send(SpeakerCommand::ResetMeeting);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn clear_content(&mut self) {
+        self.transcript_store.clear();
+        self.recent_questions.clear();
+        self.answer_history.clear();
+        self.active_answer_idx = 0;
+        self.active_them_start_sample = None;
+        self.editing_turn_id = None;
+        self.inline_rename_draft.clear();
+        self.transient_notice = None;
+        let _ = self.answer_handle.cmd_tx.try_send(AnswerCommand::Cancel);
+        let _ = self
+            .speaker_handle
+            .cmd_tx
+            .try_send(SpeakerCommand::ResetMeeting);
+        tracing::info!("Cleared overlay content, cancelled answers, and deleted voice embeddings");
+    }
+
+    fn sync_settings_bridge(&mut self) {
+        let mut pending_sample_q: Option<String> = None;
+
+        if let Ok(mut bridge) = self.settings_bridge.lock() {
+            self.config.overlay_opacity = bridge.overlay_opacity;
+            self.config.font_size = bridge.font_size;
+            self.config.speaker_confidence_threshold = bridge
+                .speaker_confidence_threshold
+                .clamp(MIN_CONFIDENCE_THRESHOLD, MAX_CONFIDENCE_THRESHOLD);
+            self.config.headphones_override_confirmed = bridge.headphones_override_confirmed;
+            for (speaker_id, new_name) in bridge.rename_requests.drain(..) {
+                self.transcript_store.rename_speaker(speaker_id, &new_name);
+            }
+            if bridge.reset_speakers_requested {
+                bridge.reset_speakers_requested = false;
+                let _ = self
+                    .speaker_handle
+                    .cmd_tx
+                    .try_send(SpeakerCommand::ResetMeeting);
+                self.transcript_store.clear();
+                self.active_them_start_sample = None;
+                self.editing_turn_id = None;
+                self.transient_notice = Some("Ended meeting & deleted voice embeddings".to_string());
+            }
+            if bridge.answer_provider != self.config.answer_provider {
+                self.config.answer_provider = bridge.answer_provider;
+                self.push_answer_config();
+            }
+            if !bridge.google_primary_model.is_empty()
+                && bridge.google_primary_model != self.config.google_primary_model
+            {
+                self.config.google_primary_model = bridge.google_primary_model.clone();
+                self.push_answer_config();
+            }
+            if !bridge.google_backup_model.is_empty()
+                && bridge.google_backup_model != self.config.google_backup_model
+            {
+                self.config.google_backup_model = bridge.google_backup_model.clone();
+                self.push_answer_config();
+            }
+            if !bridge.groq_primary_model.is_empty()
+                && bridge.groq_primary_model != self.config.groq_primary_model
+            {
+                self.config.groq_primary_model = bridge.groq_primary_model.clone();
+                self.push_answer_config();
+            }
+            if !bridge.groq_backup_model.is_empty()
+                && bridge.groq_backup_model != self.config.groq_backup_model
+            {
+                self.config.groq_backup_model = bridge.groq_backup_model.clone();
+                self.push_answer_config();
+            }
+            if self.exclude_from_capture != bridge.exclude_from_capture {
+                self.exclude_from_capture = bridge.exclude_from_capture;
+                self.needs_affinity_recheck = true;
+            }
+            if bridge.refresh_models_requested {
+                bridge.refresh_models_requested = false;
+                let _ = self
+                    .answer_handle
+                    .cmd_tx
+                    .try_send(AnswerCommand::RefreshModels);
+            }
+            if bridge.test_gemini_requested {
+                bridge.test_gemini_requested = false;
+                let lang = bridge.language_draft.trim().to_string();
+                let _ = self
+                    .stt_handle
+                    .cmd_tx
+                    .try_send(SttCommand::TestConnection(SttConfig {
+                        api_key: bridge.gemini_key_draft.trim().to_string(),
+                        model: self.config.stt_model.clone(),
+                        language_code: if lang.is_empty() { None } else { Some(lang) },
+                    }));
+            }
+            if bridge.test_groq_requested {
+                bridge.test_groq_requested = false;
+                let _ = self
+                    .answer_handle
+                    .cmd_tx
+                    .try_send(AnswerCommand::TestConnection {
+                        provider: AnswerProvider::Groq,
+                        api_key: bridge.groq_key_draft.trim().to_string(),
+                        primary_model: bridge.groq_primary_model.clone(),
+                        backup_model: bridge.groq_backup_model.clone(),
+                    });
+            }
+            if bridge.test_answer_requested {
+                bridge.test_answer_requested = false;
+                let (api_key, primary_model, backup_model) = match bridge.answer_provider {
+                    AnswerProvider::Google => (
+                        bridge.gemini_key_draft.trim().to_string(),
+                        bridge.google_primary_model.clone(),
+                        bridge.google_backup_model.clone(),
+                    ),
+                    AnswerProvider::Groq => (
+                        bridge.groq_key_draft.trim().to_string(),
+                        bridge.groq_primary_model.clone(),
+                        bridge.groq_backup_model.clone(),
+                    ),
+                };
+                let _ = self
+                    .answer_handle
+                    .cmd_tx
+                    .try_send(AnswerCommand::TestConnection {
+                        provider: bridge.answer_provider,
+                        api_key,
+                        primary_model,
+                        backup_model,
+                    });
+            }
+            if bridge.apply_ai_requested {
+                bridge.apply_ai_requested = false;
+                let new_gemini = bridge.gemini_key_draft.trim().to_string();
+                let new_groq = bridge.groq_key_draft.trim().to_string();
+                let new_lang = bridge.language_draft.trim().to_string();
+
+                if new_gemini != self.gemini_api_key || new_lang != self.config.language_code {
+                    self.gemini_api_key = new_gemini;
+                    self.config.language_code = new_lang;
+                    let new_stt_cfg = if self.gemini_api_key.is_empty() {
+                        None
+                    } else {
+                        Some(SttConfig {
+                            api_key: self.gemini_api_key.clone(),
+                            model: self.config.stt_model.clone(),
+                            language_code: if self.config.language_code.is_empty() {
+                                None
+                            } else {
+                                Some(self.config.language_code.clone())
+                            },
+                        })
+                    };
+                    let _ = self
+                        .stt_handle
+                        .cmd_tx
+                        .try_send(SttCommand::UpdateConfig(new_stt_cfg));
+                }
+
+                self.groq_api_key = new_groq;
+                self.config.answer_provider = bridge.answer_provider;
+                self.config.context_notes = bridge.context_notes_draft.clone();
+
+                let save_gemini_res =
+                    credentials::save_api_key(ApiKeySlot::Gemini, &self.gemini_api_key);
+                let save_groq_res =
+                    credentials::save_api_key(ApiKeySlot::Groq, &self.groq_api_key);
+
+                self.push_answer_config();
+
+                self.transient_notice = match (save_gemini_res, save_groq_res) {
+                    (Ok(()), Ok(())) => {
+                        Some("Saved API keys to Windows Credential Manager".to_string())
+                    }
+                    (Err(e), _) | (_, Err(e)) => Some(e),
+                };
+            }
+            if bridge.check_update_requested {
+                bridge.check_update_requested = false;
+                self.update_status = UpdateStatus::Checking;
+                spawn_update_check(
+                    &self.tokio_handle,
+                    self.update_tx.clone(),
+                    Arc::clone(&self.repaint_cb),
+                    false,
+                );
+            }
+            if bridge.one_click_update_requested {
+                bridge.one_click_update_requested = false;
+                let known_release = match &self.update_status {
+                    UpdateStatus::Available(info) => Some(info.clone()),
+                    _ => None,
+                };
+                if let Some(info) = known_release {
+                    self.update_status = UpdateStatus::Downloading(info.tag_name.clone());
+                    spawn_one_click_install(
+                        &self.tokio_handle,
+                        info,
+                        self.update_tx.clone(),
+                        Arc::clone(&self.repaint_cb),
+                    );
+                } else {
+                    self.update_status = UpdateStatus::Checking;
+                    spawn_update_check(
+                        &self.tokio_handle,
+                        self.update_tx.clone(),
+                        Arc::clone(&self.repaint_cb),
+                        true,
+                    );
+                }
+            }
+            if bridge.close_requested {
+                bridge.close_requested = false;
+                self.show_settings = false;
+            }
+            if bridge.start_wav_requested {
+                bridge.start_wav_requested = false;
+                if self
+                    .audio_handle
+                    .cmd_tx
+                    .try_send(AudioCommand::StartDebugWavCapture)
+                    .is_ok()
+                {
+                    self.wav_remaining_secs = Some(10.0);
+                    self.transient_notice = Some("Saving 10s WAV (10.0s)...".to_string());
+                }
+            }
+            if bridge.add_sample_requested {
+                bridge.add_sample_requested = false;
+                let sample_q = "Can you walk me through our Q1 rollout plan?".to_string();
+                self.transcript_store
+                    .push_final(Speaker::Them, sample_q.clone(), true);
+                self.transcript_store.push_final(
+                    Speaker::Them,
+                    "and what dependencies are still open?".to_string(),
+                    false,
+                );
+                pending_sample_q = Some(sample_q);
+            }
+
+            bridge.paused = self.paused;
+            bridge.them_status = self.them_status.clone();
+            bridge.me_status = self.me_status.clone();
+            bridge.them_stt_state = self.them_stt_state.clone();
+            bridge.me_stt_state = self.me_stt_state.clone();
+            bridge.google_models = self.google_models.clone();
+            bridge.groq_models = self.groq_models.clone();
+            bridge.models_status = self.models_status.clone();
+            bridge.wav_remaining_secs = self.wav_remaining_secs;
+            bridge.last_wav_paths = self.last_wav_paths.clone();
+            bridge.speaker_engine_state = self.speaker_engine_state.clone();
+            bridge.known_speakers = self.transcript_store.known_speakers();
+            bridge.echo_suppressed_count = self.transcript_store.echo_suppressed_count;
+            bridge.update_status = self.update_status.clone();
+            bridge.capture_status = self.capture_status.clone();
+            bridge.hotkey_statuses = self.hotkey_statuses.clone();
+        }
+
+        if let Some(q) = pending_sample_q {
+            self.trigger_answer(q, true);
+        }
+    }
+
+    fn push_answer_config(&self) {
+        let _ = self
+            .answer_handle
+            .cmd_tx
+            .try_send(AnswerCommand::UpdateConfig(AnswerConfig {
+                provider: self.config.answer_provider,
+                gemini_api_key: self.gemini_api_key.clone(),
+                groq_api_key: self.groq_api_key.clone(),
+                google_primary_model: self.config.google_primary_model.clone(),
+                google_backup_model: self.config.google_backup_model.clone(),
+                groq_primary_model: self.config.groq_primary_model.clone(),
+                groq_backup_model: self.config.groq_backup_model.clone(),
+                context_notes: self.config.context_notes.clone(),
+            }));
+    }
+
+    fn hotkey_label(&self, action: HotkeyAction) -> String {
+        self.config
+            .hotkeys
+            .iter()
+            .find(|b| b.action == action)
+            .map(|b| b.display())
+            .unwrap_or_else(|| "Unbound".to_string())
+    }
+}
+
+impl eframe::App for OverlayApp {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.process_hotkeys(ctx);
+        self.process_audio_events();
+        self.process_stt_events(ctx);
+        self.process_speaker_events();
+        self.process_update_events(ctx);
+        self.process_answer_events();
+        self.sync_settings_bridge();
+
+        if self.needs_affinity_recheck
+            || self.last_affinity_check.elapsed() >= AFFINITY_RECHECK_INTERVAL
+        {
+            self.refresh_capture_guard(frame);
+            if let Ok(mut bridge) = self.settings_bridge.lock() {
+                bridge.capture_status = self.capture_status.clone();
+            }
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = self
+            .speaker_handle
+            .cmd_tx
+            .try_send(SpeakerCommand::ResetMeeting);
+        let _ = self.speaker_handle.cmd_tx.try_send(SpeakerCommand::Shutdown);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        Color32::TRANSPARENT.to_normalized_gamma_f32()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        configure_glass_visuals(&ctx);
+
+        let outer_rect = ui.max_rect();
+        let resize_dir = detect_resize_direction(&ctx, outer_rect);
+        if let Some(dir) = resize_dir {
+            ctx.set_cursor_icon(resize_cursor(dir));
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+            }
+        }
+
+        let bg_alpha = (self.config.overlay_opacity.clamp(0.35, 0.96) * 255.0).round() as u8;
+        let panel_frame = Frame::new()
+            .fill(with_alpha(WINDOW_BG, bg_alpha))
+            .corner_radius(CornerRadius::same(WINDOW_RADIUS))
+            .stroke(Stroke::new(1.0, with_alpha(CARD_BORDER, 200)))
+            .inner_margin(Margin::same(OUTER_PADDING));
+
+        CentralPanel::default().frame(panel_frame).show(ui, |ui| {
+            self.render_header(ui, &ctx, resize_dir.is_some());
+
+            if !self.capture_status.all_protected {
+                ui.add_space(CONTROL_SPACING);
+                self.render_capture_alert(ui);
+            }
+
+            if let Some((stt_warn, is_error)) = self.stt_warning_banner() {
+                ui.add_space(CONTROL_SPACING);
+                render_stt_alert(ui, &stt_warn, is_error);
+            }
+
+            if self.config.require_headphones
+                && !self.config.headphones_override_confirmed
+                && classify_output_device_headphone_status(&self.them_status.device_name)
+                    == HeadphoneStatus::SpeakersDetected
+            {
+                ui.add_space(CONTROL_SPACING);
+                render_stt_alert(
+                    ui,
+                    &format!(
+                        "Headphones required: Output is '{}' — plug in headphones (or confirm 3.5mm jack in Settings → Audio).",
+                        truncate_label(&self.them_status.device_name, 34)
+                    ),
+                    false,
+                );
+            }
+
+            ui.add_space(CONTROL_SPACING);
+
+            let footer_h = 22.0;
+            let spacing_y = ui.spacing().item_spacing.y;
+            let body_h = (ui.available_height() - footer_h - spacing_y).max(60.0);
+            ui.allocate_ui(egui::vec2(ui.available_width(), body_h), |ui| {
+                ui.set_clip_rect(ui.max_rect());
+                ui.set_max_height(body_h);
+                self.render_body(ui, &ctx);
+            });
+
+            self.render_footer(ui);
+        });
+
+        if self.show_settings {
+            self.render_settings_window(&ctx);
+        }
+    }
+}
+
+impl OverlayApp {
+    fn render_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, on_resize_edge: bool) {
+        let total_w = ui.available_width();
+        let right_reserve = 148.0;
+        let compact_title = total_w < 430.0;
+
+        let header_resp = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = CONTROL_SPACING;
+            let left_w = (total_w - right_reserve).max(90.0);
+
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_w, 26.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_clip_rect(ui.max_rect());
+                    paint_brand_icon(ui);
+                    ui.label(
+                        RichText::new(if compact_title {
+                            "Copilot"
+                        } else {
+                            "Meeting Copilot"
+                        })
+                        .strong()
+                        .size(if compact_title { 14.5 } else { 16.0 })
+                        .color(TEXT_PRIMARY),
+                    );
+
+                    if !self.exclude_from_capture {
+                        status_pill(
+                            ui,
+                            "Visible",
+                            ERROR_RED,
+                            with_alpha(ERROR_RED, 45),
+                            Color32::WHITE,
+                        );
+                    } else if !self.capture_status.all_protected {
+                        status_pill(
+                            ui,
+                            "Unprotected",
+                            ERROR_RED,
+                            with_alpha(ERROR_RED, 45),
+                            Color32::WHITE,
+                        );
+                    } else if self.paused {
+                        status_pill(
+                            ui,
+                            "Paused",
+                            PAUSED_AMBER,
+                            with_alpha(PAUSED_AMBER, 35),
+                            Color32::from_rgb(0xFD, 0xE6, 0x8A),
+                        );
+                    } else if self.is_listening() {
+                        status_pill(
+                            ui,
+                            "Listening",
+                            LISTENING_GREEN,
+                            with_alpha(LISTENING_GREEN, 35),
+                            Color32::from_rgb(0xBB, 0xF7, 0xD0),
+                        );
+                    } else {
+                        status_pill(
+                            ui,
+                            "Starting",
+                            TEXT_MUTED,
+                            with_alpha(CARD_BORDER, 90),
+                            TEXT_PRIMARY,
+                        );
+                    }
+                },
+            );
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let mut left_edge = ui.max_rect().right();
+
+                let quit_resp = icon_button(ui, HeaderIcon::Close, "Quit Meeting Copilot");
+                left_edge = left_edge.min(quit_resp.rect.left());
+                if quit_resp.clicked() {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+
+                let hide_key = self.hotkey_label(HotkeyAction::ToggleVisibility);
+                let hide_resp =
+                    icon_button(ui, HeaderIcon::Minimize, &format!("Hide overlay ({hide_key})"));
+                left_edge = left_edge.min(hide_resp.rect.left());
+                if hide_resp.clicked() {
+                    self.visible = false;
+                    self.show_settings = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                }
+
+                let settings_resp = icon_button(
+                    ui,
+                    HeaderIcon::Settings,
+                    "Settings, AI keys, models & capture guard",
+                );
+                left_edge = left_edge.min(settings_resp.rect.left());
+                if settings_resp.clicked() {
+                    self.show_settings = !self.show_settings;
+                    self.needs_affinity_recheck = true;
+                }
+
+                let clear_key = self.hotkey_label(HotkeyAction::Clear);
+                let clear_resp = icon_button(
+                    ui,
+                    HeaderIcon::Trash,
+                    &format!("Clear transcript & answers ({clear_key})"),
+                );
+                left_edge = left_edge.min(clear_resp.rect.left());
+                if clear_resp.clicked() {
+                    self.clear_content();
+                }
+
+                let pause_key = self.hotkey_label(HotkeyAction::TogglePause);
+                let (pause_icon, pause_tip) = if self.paused {
+                    (HeaderIcon::Play, format!("Resume ({pause_key})"))
+                } else {
+                    (HeaderIcon::Pause, format!("Pause ({pause_key})"))
+                };
+                let pause_resp = icon_button(ui, pause_icon, &pause_tip);
+                left_edge = left_edge.min(pause_resp.rect.left());
+                if pause_resp.clicked() {
+                    self.set_paused(!self.paused);
+                }
+
+                left_edge
+            })
+            .inner
+        });
+
+        let buttons_min_x = header_resp.inner;
+        if !on_resize_edge {
+            let full_rect = header_resp.response.rect;
+            let drag_right = (buttons_min_x - 8.0).max(full_rect.left());
+            if drag_right > full_rect.left() + 8.0 {
+                let drag_rect =
+                    Rect::from_min_max(full_rect.min, Pos2::new(drag_right, full_rect.max.y));
+                let drag_sense = ui.interact(
+                    drag_rect,
+                    ui.scope_id().with("header_drag"),
+                    Sense::click_and_drag(),
+                );
+                if drag_sense.hovered() && !ctx.egui_is_using_pointer() {
+                    ui.output_mut(|o| o.cursor_icon = CursorIcon::Grab);
+                }
+                if drag_sense.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+            }
+        }
+    }
+
+    fn render_capture_alert(&mut self, ui: &mut egui::Ui) {
+        let title = if self.exclude_from_capture {
+            "Capture exclusion failed — overlay may appear in screen shares."
+        } else {
+            "Screenshot Debug Mode is ON — overlay is visible to capture."
+        };
+        let detail = self.capture_status.failure_summary.as_deref();
+
+        Frame::new()
+            .fill(with_alpha(ERROR_RED, 38))
+            .corner_radius(CornerRadius::same(10))
+            .stroke(Stroke::new(1.0, with_alpha(ERROR_RED, 185)))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let btn_reserve = if self.exclude_from_capture { 0.0 } else { 88.0 };
+                    let text_w = (ui.available_width() - btn_reserve).max(100.0);
+                    ui.allocate_ui(egui::vec2(text_w, 0.0), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(title)
+                                    .strong()
+                                    .color(Color32::from_rgb(0xFE, 0xCA, 0xCA))
+                                    .size(11.5),
+                            )
+                            .wrap(),
+                        );
+                    });
+
+                    if !self.exclude_from_capture {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let btn = egui::Button::new(
+                                RichText::new("Re-enable").size(11.5).color(Color32::WHITE),
+                            )
+                            .fill(ERROR_RED)
+                            .corner_radius(CornerRadius::same(PILL_RADIUS));
+                            if ui.add(btn).clicked() {
+                                self.exclude_from_capture = true;
+                                self.needs_affinity_recheck = true;
+                                if let Ok(mut bridge) = self.settings_bridge.lock() {
+                                    bridge.exclude_from_capture = true;
+                                }
+                            }
+                        });
+                    }
+                });
+
+                if self.exclude_from_capture
+                    && let Some(err_text) = detail
+                {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(err_text)
+                                .color(Color32::from_rgb(0xFC, 0xA5, 0xA5))
+                                .size(11.0),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+    }
+
+    fn render_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let font_size = self.config.font_size;
+        let card_alpha = ((self.config.overlay_opacity.clamp(0.35, 0.96) * 0.92 + 0.08) * 235.0)
+            .round() as u8;
+        let total_h = ui.available_height().max(120.0);
+        let item_y = ui.spacing().item_spacing.y;
+        let spacing = (SECTION_SPACING - item_y).max(4.0);
+        let min_transcript_h = 74.0;
+        let answer_max_h = (total_h - min_transcript_h - spacing - item_y * 2.0)
+            .max((total_h * 0.68).max(96.0));
+        let current_answer = self.answer_history.get(self.active_answer_idx).cloned();
+        let answer_target_h = match &current_answer {
+            None => (font_size + 52.0).min(answer_max_h),
+            // Give Suggested Answer the majority of the overlay so full interview answers fit without scrolling.
+            Some(_) => answer_max_h,
+        };
+
+        // Suggested Answer Card (#1E293B with subtle #6366F1 accent border)
+        ui.allocate_ui(egui::vec2(ui.available_width(), answer_target_h), |ui| {
+            ui.set_max_height(answer_target_h);
+            ui.set_clip_rect(ui.max_rect());
+            Frame::new()
+                .fill(with_alpha(ANSWER_CARD_BG, card_alpha))
+                .corner_radius(CornerRadius::same(CARD_RADIUS))
+                .stroke(Stroke::new(1.0, with_alpha(PRIMARY_ACCENT, 130)))
+                .inner_margin(Margin::same(CARD_PADDING))
+                .show(ui, |ui| {
+                    let avail = ui.available_size();
+                    ui.set_min_size(avail);
+                    ui.set_max_height(avail.y);
+                    let is_streaming = current_answer
+                        .as_ref()
+                        .is_some_and(|e| e.status == AnswerEntryStatus::Streaming);
+
+                    ui.horizontal(|ui| {
+                        paint_sparkle_icon(ui, BUTTON_HOVER);
+                        ui.label(
+                            RichText::new("Suggested Answer")
+                                .strong()
+                                .size(14.0)
+                                .color(TEXT_PRIMARY),
+                        );
+                        if is_streaming || (!self.paused && self.is_listening()) {
+                            let t = ui.input(|i| i.time);
+                            let pulse = ((t * 4.0).sin() * 0.5 + 0.5) as f32;
+                            let dot_alpha = (110.0 + pulse * 145.0) as u8;
+                            let dot_color = if is_streaming {
+                                PRIMARY_ACCENT
+                            } else {
+                                THEM_SPEAKER
+                            };
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                dot_rect.center(),
+                                3.5,
+                                with_alpha(dot_color, dot_alpha),
+                            );
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let ans_key = self.hotkey_label(HotkeyAction::AnswerNow);
+                            if ui
+                                .small_button("Answer")
+                                .on_hover_text(format!("Answer latest 'Them' line now ({ans_key})"))
+                                .clicked()
+                            {
+                                self.trigger_answer_now();
+                            }
+
+                            let copy_key = self.hotkey_label(HotkeyAction::CopyAnswer);
+                            if ui
+                                .add_enabled(current_answer.is_some(), egui::Button::new("Copy").small())
+                                .on_hover_text(format!("Copy question & answer ({copy_key})"))
+                                .clicked()
+                            {
+                                self.copy_current_answer(ctx);
+                            }
+
+                            if !self.answer_history.is_empty() {
+                                let next_key = self.hotkey_label(HotkeyAction::NextAnswer);
+                                let can_next = self.active_answer_idx + 1 < self.answer_history.len();
+                                if ui
+                                    .add_enabled(can_next, egui::Button::new(">").small())
+                                    .on_hover_text(format!("Next answer ({next_key})"))
+                                    .clicked()
+                                {
+                                    self.next_answer();
+                                }
+
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}/{}",
+                                        self.active_answer_idx + 1,
+                                        self.answer_history.len()
+                                    ))
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                                );
+
+                                let prev_key = self.hotkey_label(HotkeyAction::PrevAnswer);
+                                let can_prev = self.active_answer_idx > 0;
+                                if ui
+                                    .add_enabled(can_prev, egui::Button::new("<").small())
+                                    .on_hover_text(format!("Previous answer ({prev_key})"))
+                                    .clicked()
+                                {
+                                    self.prev_answer();
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("answer_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| match &current_answer {
+                            None => {
+                                let active_key_empty = match self.config.answer_provider {
+                                    AnswerProvider::Google => self.gemini_api_key.trim().is_empty(),
+                                    AnswerProvider::Groq => self.groq_api_key.trim().is_empty(),
+                                };
+                                let hint = if self.paused {
+                                    "Paused — resume to listen for questions."
+                                } else if active_key_empty {
+                                    match self.config.answer_provider {
+                                        AnswerProvider::Google => {
+                                            "Add your Gemini API key in Settings for live answers."
+                                        }
+                                        AnswerProvider::Groq => {
+                                            "Add your Groq API key in Settings for live answers."
+                                        }
+                                    }
+                                } else {
+                                    "Listening for questions..."
+                                };
+                                ui.label(RichText::new(hint).size(font_size).color(TEXT_MUTED));
+                            }
+                            Some(entry) => {
+                                // Show compact question + model latency line at top
+                                let q_short = truncate_label(&entry.question, 130);
+                                let q_resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("Q: {q_short}"))
+                                            .strong()
+                                            .size((font_size - 1.0).max(11.0))
+                                            .color(Color32::from_rgb(0x93, 0xC5, 0xFD)),
+                                    )
+                                    .wrap(),
+                                );
+                                if q_short.len() < entry.question.len() {
+                                    q_resp.on_hover_text(&entry.question);
+                                }
+
+                                if let Some(model) = &entry.model {
+                                    let meta = match entry.first_word_ms {
+                                        Some(ms) => format!("{model} • {ms} ms first word"),
+                                        None => model.clone(),
+                                    };
+                                    ui.label(
+                                        RichText::new(meta)
+                                            .size(10.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                }
+                                ui.add_space(3.0);
+
+                                match &entry.status {
+                                    AnswerEntryStatus::Failed(err) => {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(err)
+                                                    .size(font_size - 0.5)
+                                                    .color(ERROR_RED),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    AnswerEntryStatus::Streaming
+                                        if entry.summary.is_none() && entry.bullets.is_empty() =>
+                                    {
+                                        ui.label(
+                                            RichText::new("Streaming interview answer...")
+                                                .italics()
+                                                .size(font_size)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    }
+                                    _ => {
+                                        if let Some(summary) = &entry.summary {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(summary)
+                                                        .size(font_size)
+                                                        .color(TEXT_PRIMARY),
+                                                )
+                                                .wrap(),
+                                            );
+                                            if !entry.bullets.is_empty() {
+                                                ui.add_space(4.0);
+                                            }
+                                        }
+                                        for bullet in entry.bullets.iter().take(4) {
+                                            ui.horizontal_top(|ui| {
+                                                ui.label(
+                                                    RichText::new("•")
+                                                        .strong()
+                                                        .size(font_size)
+                                                        .color(THEM_SPEAKER),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(bullet)
+                                                            .size(font_size)
+                                                            .color(TEXT_PRIMARY),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                });
+        });
+
+        ui.add_space(spacing);
+
+        // Live Transcript Card (#0F172A with #334155 border) fills the exact remaining height.
+        let transcript_h = (ui.available_height() - 2.0).max(48.0);
+        ui.allocate_ui(egui::vec2(ui.available_width(), transcript_h), |ui| {
+            ui.set_max_height(transcript_h);
+            ui.set_clip_rect(ui.max_rect());
+            Frame::new()
+                .fill(with_alpha(TRANSCRIPT_CARD_BG, card_alpha))
+                .corner_radius(CornerRadius::same(CARD_RADIUS))
+                .stroke(Stroke::new(1.0, CARD_BORDER))
+                .inner_margin(Margin::same(CARD_PADDING))
+                .show(ui, |ui| {
+                    let avail = ui.available_size();
+                    ui.set_min_size(avail);
+                    ui.set_max_height(avail.y);
+                    ui.label(
+                        RichText::new("Transcript")
+                            .strong()
+                            .size(14.0)
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(4.0);
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("transcript_scroll")
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            if self.transcript_store.items().is_empty() {
+                                let empty_hint = if self.gemini_api_key.is_empty() {
+                                    "Add your Gemini API key in Settings to start live transcription."
+                                } else {
+                                    "Live transcript will appear here."
+                                };
+                                ui.label(
+                                    RichText::new(empty_hint)
+                                        .size(font_size)
+                                        .color(TEXT_MUTED),
+                                );
+                            } else {
+                                let items: Vec<_> = self.transcript_store.items().iter().cloned().collect();
+                                let editing_id = self.editing_turn_id;
+
+                                for item in &items {
+                                    let (speaker_tag, badge_color, is_clickable) = match item.speaker {
+                                        Speaker::Me => ("Me".to_string(), ME_SPEAKER, false),
+                                        Speaker::Them => {
+                                            let tag = self.transcript_store.format_them_badge(item);
+                                            let color = match &item.them_label {
+                                                Some(ThemSpeakerLabel::Unknown { .. }) => {
+                                                    Color32::from_rgb(0x64, 0x74, 0x8B)
+                                                }
+                                                _ => THEM_SPEAKER,
+                                            };
+                                            (tag, color, true)
+                                        }
+                                    };
+
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if is_clickable {
+                                            let btn = egui::Button::new(
+                                                RichText::new(&speaker_tag)
+                                                    .strong()
+                                                    .size(11.5)
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(badge_color)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(PILL_RADIUS));
+                                            let mut resp = ui.add(btn);
+                                            if let Some(ThemSpeakerLabel::Unknown { reason }) =
+                                                &item.them_label
+                                            {
+                                                resp = resp.on_hover_text(format!(
+                                                    "Unknown ({reason}) — click to assign or rename"
+                                                ));
+                                            } else {
+                                                resp = resp.on_hover_text(
+                                                    "Click to rename this speaker or reassign line",
+                                                );
+                                            }
+                                            if resp.clicked() {
+                                                if self.editing_turn_id == Some(item.id) {
+                                                    self.editing_turn_id = None;
+                                                } else {
+                                                    self.editing_turn_id = Some(item.id);
+                                                    self.inline_rename_draft = match &item.them_label {
+                                                        Some(ThemSpeakerLabel::Identified {
+                                                            speaker_id,
+                                                            ..
+                                                        }) => self
+                                                            .transcript_store
+                                                            .speaker_display_name(*speaker_id),
+                                                        _ => String::new(),
+                                                    };
+                                                }
+                                            }
+                                        } else {
+                                            Frame::new()
+                                                .fill(badge_color)
+                                                .corner_radius(CornerRadius::same(PILL_RADIUS))
+                                                .inner_margin(Margin::symmetric(7, 1))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(&speaker_tag)
+                                                            .strong()
+                                                            .size(11.5)
+                                                            .color(Color32::WHITE),
+                                                    );
+                                                });
+                                        }
+
+                                        let mut text = RichText::new(&item.text).size(font_size);
+                                        if item.is_final {
+                                            text = text.color(TEXT_PRIMARY);
+                                        } else {
+                                            text = text.italics().color(TEXT_MUTED);
+                                        }
+                                        ui.label(text);
+                                    });
+
+                                    if editing_id == Some(item.id) && item.speaker == Speaker::Them {
+                                        Frame::new()
+                                            .fill(with_alpha(ANSWER_CARD_BG, 235))
+                                            .corner_radius(CornerRadius::same(8))
+                                            .stroke(Stroke::new(1.0, CARD_BORDER))
+                                            .inner_margin(Margin::symmetric(8, 4))
+                                            .show(ui, |ui| {
+                                                if let Some(ThemSpeakerLabel::Identified {
+                                                    speaker_id,
+                                                    ..
+                                                }) = &item.them_label
+                                                {
+                                                    let sid = *speaker_id;
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.label(
+                                                            RichText::new("Rename:")
+                                                                .size(11.0)
+                                                                .color(TEXT_MUTED),
+                                                        );
+                                                        let edit_resp = ui.add_sized(
+                                                            [120.0, 20.0],
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.inline_rename_draft,
+                                                            )
+                                                            .hint_text("Speaker name"),
+                                                        );
+                                                        let enter_pressed = edit_resp.lost_focus()
+                                                            && ui.input(|i| {
+                                                                i.key_pressed(egui::Key::Enter)
+                                                            });
+                                                        if ui.small_button("Apply").clicked()
+                                                            || enter_pressed
+                                                        {
+                                                            self.transcript_store.rename_speaker(
+                                                                sid,
+                                                                &self.inline_rename_draft,
+                                                            );
+                                                            self.editing_turn_id = None;
+                                                        }
+                                                    });
+                                                }
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        RichText::new("Assign line:")
+                                                            .size(11.0)
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                    for (sid, name) in
+                                                        self.transcript_store.known_speakers()
+                                                    {
+                                                        if ui.small_button(&name).clicked() {
+                                                            self.transcript_store
+                                                                .reassign_line_speaker(
+                                                                    item.id,
+                                                                    ThemSpeakerLabel::Identified {
+                                                                        speaker_id: sid,
+                                                                        confidence: 1.0,
+                                                                    },
+                                                                );
+                                                            self.editing_turn_id = None;
+                                                        }
+                                                    }
+                                                    if ui.small_button("+ New Speaker").clicked() {
+                                                        let sid = self
+                                                            .transcript_store
+                                                            .register_next_speaker_id();
+                                                        self.transcript_store
+                                                            .reassign_line_speaker(
+                                                                item.id,
+                                                                ThemSpeakerLabel::Identified {
+                                                                    speaker_id: sid,
+                                                                    confidence: 1.0,
+                                                                },
+                                                            );
+                                                        self.editing_turn_id = None;
+                                                    }
+                                                    if ui.small_button("Unknown").clicked() {
+                                                        self.transcript_store
+                                                            .reassign_line_speaker(
+                                                                item.id,
+                                                                ThemSpeakerLabel::Unknown {
+                                                                    reason: "marked by user"
+                                                                        .to_string(),
+                                                                },
+                                                            );
+                                                        self.editing_turn_id = None;
+                                                    }
+                                                    if ui.small_button("Close").clicked() {
+                                                        self.editing_turn_id = None;
+                                                    }
+                                                });
+                                            });
+                                    }
+                                    ui.add_space(3.0);
+                                }
+                            }
+                        });
+                });
+        });
+    }
+
+    fn render_footer(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let (dot_color, status_text) = if let Some(notice) = &self.transient_notice {
+                (LISTENING_GREEN, notice.as_str())
+            } else if !self.capture_status.all_protected {
+                (ERROR_RED, "Capture protection attention required")
+            } else if self.paused {
+                (PAUSED_AMBER, "Paused")
+            } else if self.is_listening() {
+                (LISTENING_GREEN, "Ready. Listening for speech...")
+            } else {
+                (TEXT_MUTED, "Initializing audio streams...")
+            };
+
+            let text_w = (ui.available_width() - 28.0).max(80.0);
+            ui.allocate_ui(egui::vec2(text_w, 16.0), |ui| {
+                ui.set_clip_rect(ui.max_rect());
+                ui.horizontal(|ui| {
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 12.0), Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 3.2, dot_color);
+                    ui.label(RichText::new(status_text).size(12.0).color(TEXT_MUTED));
+                });
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                paint_resize_grip(ui);
+            });
+        });
+    }
+
+    fn render_settings_window(&mut self, ctx: &egui::Context) {
+        let bridge = Arc::clone(&self.settings_bridge);
+        let root_ctx = ctx.clone();
+
+        ctx.show_viewport_deferred(
+            ViewportId::from_hash_of("copilot_settings_window"),
+            egui::ViewportBuilder::default()
+                .with_title("MeetMate Settings")
+                .with_inner_size([420.0, 560.0])
+                .with_min_inner_size([350.0, 360.0])
+                .with_decorations(false)
+                .with_transparent(true)
+                .with_window_level(WindowLevel::AlwaysOnTop),
+            move |ui, _class| {
+                let popup_ctx = ui.ctx().clone();
+                configure_glass_visuals(&popup_ctx);
+
+                let resize_dir = detect_resize_direction(&popup_ctx, ui.max_rect());
+                if let Some(dir) = resize_dir {
+                    popup_ctx.set_cursor_icon(resize_cursor(dir));
+                    if popup_ctx.input(|i| i.pointer.primary_pressed()) {
+                        popup_ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+                    }
+                }
+
+                let frame = Frame::new()
+                    .fill(with_alpha(WINDOW_BG, 242))
+                    .corner_radius(CornerRadius::same(WINDOW_RADIUS))
+                    .stroke(Stroke::new(1.0, with_alpha(CARD_BORDER, 210)))
+                    .inner_margin(Margin::same(OUTER_PADDING));
+
+                let mut need_root_repaint = false;
+
+                CentralPanel::default().frame(frame).show(ui, |ui| {
+                    let header = ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = CONTROL_SPACING;
+                        paint_brand_icon(ui);
+                        ui.label(
+                            RichText::new("MeetMate Settings")
+                                .strong()
+                                .size(16.0)
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let close_btn = egui::Button::new(
+                                RichText::new("✕ Close").size(12.0).color(TEXT_PRIMARY),
+                            )
+                            .fill(with_alpha(ANSWER_CARD_BG, 230))
+                            .stroke(Stroke::new(1.0, CARD_BORDER))
+                            .corner_radius(CornerRadius::same(BUTTON_RADIUS));
+                            let close_resp = ui.add(close_btn);
+                            let left = close_resp.rect.left();
+                            if close_resp.clicked() {
+                                if let Ok(mut state) = bridge.lock() {
+                                    state.close_requested = true;
+                                }
+                                popup_ctx.send_viewport_cmd(ViewportCommand::Close);
+                                need_root_repaint = true;
+                            }
+                            left
+                        })
+                        .inner
+                    });
+
+                    let close_min_x = header.inner;
+                    if resize_dir.is_none() {
+                        let full_rect = header.response.rect;
+                        let drag_right = (close_min_x - 8.0).max(full_rect.left());
+                        if drag_right > full_rect.left() + 8.0 {
+                            let drag_rect = Rect::from_min_max(
+                                full_rect.min,
+                                Pos2::new(drag_right, full_rect.max.y),
+                            );
+                            let drag = ui.interact(
+                                drag_rect,
+                                ui.scope_id().with("settings_drag"),
+                                Sense::click_and_drag(),
+                            );
+                            if drag.hovered() && !popup_ctx.egui_is_using_pointer() {
+                                popup_ctx.set_cursor_icon(CursorIcon::Grab);
+                            }
+                            if drag.drag_started_by(egui::PointerButton::Primary) {
+                                popup_ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                            }
+                        }
+                    }
+
+                    ui.add_space(CONTROL_SPACING);
+
+                    if let Ok(mut state) = bridge.lock() {
+                        Frame::new()
+                            .fill(with_alpha(TRANSCRIPT_CARD_BG, 220))
+                            .corner_radius(CornerRadius::same(10))
+                            .stroke(Stroke::new(1.0, CARD_BORDER))
+                            .inner_margin(Margin::same(4))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.columns(3, |cols| {
+                                    for (idx, (tab, label)) in [
+                                        (SettingsTab::AiContext, "AI & Context"),
+                                        (SettingsTab::Audio, "Audio"),
+                                        (SettingsTab::General, "General"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    {
+                                        let active = state.settings_tab == tab;
+                                        let fill = if active {
+                                            PRIMARY_ACCENT
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        let txt_color = if active { Color32::WHITE } else { TEXT_MUTED };
+                                        let btn = egui::Button::new(
+                                            RichText::new(label).strong().size(12.0).color(txt_color),
+                                        )
+                                        .fill(fill)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(BUTTON_RADIUS))
+                                        .min_size(egui::vec2(cols[idx].available_width(), 26.0));
+                                        if cols[idx].add(btn).clicked() {
+                                            state.settings_tab = tab;
+                                        }
+                                    }
+                                });
+                            });
+                    }
+
+                    ui.add_space(CONTROL_SPACING);
+
+                    let scroll_h = (ui.available_height() - 22.0).max(80.0);
+                    ui.allocate_ui(egui::vec2(ui.available_width(), scroll_h), |ui| {
+                        ui.set_max_height(scroll_h);
+                        ui.set_clip_rect(ui.max_rect());
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let Ok(mut state_guard) = bridge.lock() else {
+                                    return;
+                                };
+                                let state = &mut *state_guard;
+
+                                match state.settings_tab {
+                                    SettingsTab::AiContext => {
+                                        // Card 1: AI & Models (Gemini STT + Google/Groq Free Answers)
+                                        settings_card(ui, "AI & Context", |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Gemini Key:")
+                                                .size(12.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                        let edit_w = (ui.available_width() - 96.0).max(70.0);
+                                        ui.add_sized(
+                                            [edit_w, 22.0],
+                                            egui::TextEdit::singleline(&mut state.gemini_key_draft)
+                                                .password(!state.show_gemini_key)
+                                                .hint_text("Gemini API key (STT)"),
+                                        );
+                                        if ui
+                                            .small_button(if state.show_gemini_key {
+                                                "Hide"
+                                            } else {
+                                                "Show"
+                                            })
+                                            .clicked()
+                                        {
+                                            state.show_gemini_key = !state.show_gemini_key;
+                                        }
+                                        let test_lbl = if state.gemini_testing { "..." } else { "Test" };
+                                        if ui
+                                            .add_enabled(
+                                                !state.gemini_testing,
+                                                egui::Button::new(test_lbl).small(),
+                                            )
+                                            .on_hover_text("Test Gemini Live STT WebSocket connection")
+                                            .clicked()
+                                        {
+                                            state.gemini_testing = true;
+                                            state.gemini_test_status = None;
+                                            state.test_gemini_requested = true;
+                                            need_root_repaint = true;
+                                        }
+                                    });
+                                    if state.gemini_testing {
+                                        ui.label(
+                                            RichText::new("Testing Gemini Live connection...")
+                                                .size(11.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    } else if let Some(res) = &state.gemini_test_status {
+                                        let (msg, color) = match res {
+                                            Ok(ok) => (format!("Gemini: {ok}"), LISTENING_GREEN),
+                                            Err(err) => (format!("Gemini: {err}"), ERROR_RED),
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(msg).size(11.0).color(color),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    ui.add_space(4.0);
+
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Groq Key:")
+                                                .size(12.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                        let edit_w = (ui.available_width() - 96.0).max(70.0);
+                                        ui.add_sized(
+                                            [edit_w, 22.0],
+                                            egui::TextEdit::singleline(&mut state.groq_key_draft)
+                                                .password(!state.show_groq_key)
+                                                .hint_text("Groq free key (console.groq.com)"),
+                                        );
+                                        if ui
+                                            .small_button(if state.show_groq_key {
+                                                "Hide"
+                                            } else {
+                                                "Show"
+                                            })
+                                            .clicked()
+                                        {
+                                            state.show_groq_key = !state.show_groq_key;
+                                        }
+                                        let test_lbl = if state.groq_testing { "..." } else { "Test" };
+                                        if ui
+                                            .add_enabled(
+                                                !state.groq_testing,
+                                                egui::Button::new(test_lbl).small(),
+                                            )
+                                            .on_hover_text("Test Groq key with selected Groq model")
+                                            .clicked()
+                                        {
+                                            state.groq_testing = true;
+                                            state.groq_test_status = None;
+                                            state.test_groq_requested = true;
+                                            need_root_repaint = true;
+                                        }
+                                    });
+                                    if state.groq_testing {
+                                        ui.label(
+                                            RichText::new("Testing Groq connection...")
+                                                .size(11.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    } else if let Some(res) = &state.groq_test_status {
+                                        let (msg, color) = match res {
+                                            Ok(ok) => (format!("Groq: {ok}"), LISTENING_GREEN),
+                                            Err(err) => (format!("Groq: {err}"), ERROR_RED),
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(msg).size(11.0).color(color),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    ui.add_space(6.0);
+
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Language:")
+                                                .size(12.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.add_sized(
+                                            [76.0, 22.0],
+                                            egui::TextEdit::singleline(&mut state.language_draft)
+                                                .hint_text("en-US"),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("STT: {}", state.stt_model))
+                                                .size(11.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Answer By:")
+                                                .size(12.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                        for (prov, lbl) in [
+                                            (AnswerProvider::Google, "Google Gemini"),
+                                            (AnswerProvider::Groq, "Groq"),
+                                        ] {
+                                            let selected = state.answer_provider == prov;
+                                            let fill = if selected {
+                                                PRIMARY_ACCENT
+                                            } else {
+                                                with_alpha(ANSWER_CARD_BG, 220)
+                                            };
+                                            let txt = if selected { Color32::WHITE } else { TEXT_PRIMARY };
+                                            let btn = egui::Button::new(
+                                                RichText::new(lbl).size(11.5).color(txt),
+                                            )
+                                            .fill(fill)
+                                            .stroke(Stroke::new(1.0, CARD_BORDER))
+                                            .corner_radius(CornerRadius::same(BUTTON_RADIUS));
+                                            if ui.add(btn).clicked() {
+                                                state.answer_provider = prov;
+                                                state.answer_test_status = None;
+                                                need_root_repaint = true;
+                                            }
+                                        }
+                                        let ans_lbl = if state.answer_testing { "..." } else { "Test" };
+                                        if ui
+                                            .add_enabled(
+                                                !state.answer_testing,
+                                                egui::Button::new(ans_lbl).small(),
+                                            )
+                                            .on_hover_text("Test selected Answer Engine streaming response")
+                                            .clicked()
+                                        {
+                                            state.answer_testing = true;
+                                            state.answer_test_status = None;
+                                            state.test_answer_requested = true;
+                                            need_root_repaint = true;
+                                        }
+                                    });
+                                    if state.answer_testing {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Testing {} answers...",
+                                                state.answer_provider.label()
+                                            ))
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                        );
+                                    } else if let Some(res) = &state.answer_test_status {
+                                        let (msg, color) = match res {
+                                            Ok(ok) => (
+                                                format!("{}: {ok}", state.answer_provider.label()),
+                                                LISTENING_GREEN,
+                                            ),
+                                            Err(err) => (
+                                                format!("{}: {err}", state.answer_provider.label()),
+                                                ERROR_RED,
+                                            ),
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(msg).size(11.0).color(color),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    ui.add_space(4.0);
+
+                                    let (primary_sel, backup_sel, model_list) =
+                                        match state.answer_provider {
+                                            AnswerProvider::Google => (
+                                                &mut state.google_primary_model,
+                                                &mut state.google_backup_model,
+                                                &state.google_models,
+                                            ),
+                                            AnswerProvider::Groq => (
+                                                &mut state.groq_primary_model,
+                                                &mut state.groq_backup_model,
+                                                &state.groq_models,
+                                            ),
+                                        };
+                                    render_model_combo(
+                                        ui,
+                                        "primary_answer_combo",
+                                        "Main Model:",
+                                        primary_sel,
+                                        model_list,
+                                    );
+                                    ui.add_space(4.0);
+                                    render_model_combo(
+                                        ui,
+                                        "backup_answer_combo",
+                                        "Backup Model:",
+                                        backup_sel,
+                                        model_list,
+                                    );
+                                    ui.add_space(6.0);
+
+                                    ui.label(
+                                        RichText::new("Context Notes (optional):")
+                                            .size(12.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.label(
+                                            RichText::new("PDF → Context:")
+                                                .size(11.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.hyperlink_to(
+                                            RichText::new("Gemini ↗").size(11.0).color(BUTTON_HOVER),
+                                            "https://gemini.google.com",
+                                        );
+                                        ui.hyperlink_to(
+                                            RichText::new("ChatGPT ↗").size(11.0).color(BUTTON_HOVER),
+                                            "https://chatgpt.com",
+                                        );
+                                        ui.hyperlink_to(
+                                            RichText::new("Claude ↗").size(11.0).color(BUTTON_HOVER),
+                                            "https://claude.ai",
+                                        );
+                                        if ui
+                                            .small_button("Copy PDF Prompt")
+                                            .on_hover_text("Copy prompt to extract meeting context from your PDF/resume")
+                                            .clicked()
+                                        {
+                                            popup_ctx.copy_text(
+                                                "Summarize my attached PDF/resume into concise bullet points covering my role, skills, key projects, metrics, and background so I can paste it into my Meeting Copilot context notes.".to_string(),
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(3.0);
+                                    ui.add_sized(
+                                        [ui.available_width(), 58.0],
+                                        egui::TextEdit::multiline(&mut state.context_notes_draft)
+                                            .hint_text("Upload your PDF in Gemini/ChatGPT/Claude above, then paste the summary here..."),
+                                    );
+                                    ui.add_space(6.0);
+
+                                    ui.horizontal_wrapped(|ui| {
+                                        if accent_button(ui, "Save & Apply Keys", true).clicked() {
+                                            state.apply_ai_requested = true;
+                                            need_root_repaint = true;
+                                        }
+                                        if ui.small_button("Refresh Models").clicked() {
+                                            state.refresh_models_requested = true;
+                                            need_root_repaint = true;
+                                        }
+                                        ui.label(
+                                            RichText::new(&state.models_status)
+                                                .size(11.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    render_stt_status_line(ui, "Them", &state.them_stt_state);
+                                    render_stt_status_line(ui, "Me", &state.me_stt_state);
+                                });
+                                    }
+
+                                    SettingsTab::General => {
+                                        // Card 2: Appearance
+                                        settings_card(ui, "Appearance", |ui| {
+                                    let card_w = ui.available_width();
+                                    let label_w = 72.0;
+                                    let chip_w = 54.0;
+                                    let slider_w = (card_w - label_w - chip_w - 32.0).max(60.0);
+
+                                    ui.horizontal(|ui| {
+                                        ui.allocate_ui(egui::vec2(label_w, 20.0), |ui| {
+                                            ui.label(
+                                                RichText::new("Opacity:")
+                                                    .size(13.0)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        });
+                                        ui.spacing_mut().slider_width = slider_w;
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut state.overlay_opacity,
+                                                    0.35..=0.96,
+                                                )
+                                                .show_value(false),
+                                            )
+                                            .changed()
+                                        {
+                                            need_root_repaint = true;
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                value_chip(
+                                                    ui,
+                                                    &format!(
+                                                        "{:.0}%",
+                                                        state.overlay_opacity * 100.0
+                                                    ),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(CONTROL_SPACING);
+                                    ui.horizontal(|ui| {
+                                        ui.allocate_ui(egui::vec2(label_w, 20.0), |ui| {
+                                            ui.label(
+                                                RichText::new("Font Size:")
+                                                    .size(13.0)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        });
+                                        ui.spacing_mut().slider_width = slider_w;
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut state.font_size,
+                                                    11.0..=20.0,
+                                                )
+                                                .step_by(0.5)
+                                                .show_value(false),
+                                            )
+                                            .changed()
+                                        {
+                                            need_root_repaint = true;
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                value_chip(
+                                                    ui,
+                                                    &format!("{:.0} px", state.font_size),
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
+
+                                        ui.add_space(SECTION_SPACING);
+
+                                        // Card 4: Capture Guard
+                                        if render_capture_guard_card(
+                                            ui,
+                                            &mut state.exclude_from_capture,
+                                            &state.capture_status,
+                                        ) {
+                                            need_root_repaint = true;
+                                        }
+
+                                        ui.add_space(SECTION_SPACING);
+
+                                        // Card 5: Hotkeys
+                                        render_hotkeys_card(ui, &state.hotkey_statuses);
+
+                                        ui.add_space(SECTION_SPACING);
+
+                                        // Card 6: One-Click Updates (GitHub Releases)
+                                        settings_card(ui, "App Updates", |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Current: v{CURRENT_VERSION}"
+                                                    ))
+                                                    .size(12.0)
+                                                    .color(TEXT_MUTED),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        let busy = matches!(
+                                                            state.update_status,
+                                                            UpdateStatus::Checking
+                                                                | UpdateStatus::Downloading(_)
+                                                                | UpdateStatus::Installing(_)
+                                                        );
+                                                        if ui
+                                                            .add_enabled(
+                                                                !busy,
+                                                                egui::Button::new("Check").small(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            state.check_update_requested = true;
+                                                            need_root_repaint = true;
+                                                        }
+
+                                                        let update_label = match &state.update_status {
+                                                            UpdateStatus::Available(info) => {
+                                                                format!(
+                                                                    "Update Now ({})",
+                                                                    info.tag_name
+                                                                )
+                                                            }
+                                                            UpdateStatus::Downloading(tag) => {
+                                                                format!("Downloading {tag}...")
+                                                            }
+                                                            UpdateStatus::Installing(tag) => {
+                                                                format!("Installing {tag}...")
+                                                            }
+                                                            UpdateStatus::Checking => {
+                                                                "Checking...".to_string()
+                                                            }
+                                                            _ => "One-Click Update".to_string(),
+                                                        };
+                                                        if accent_button(ui, &update_label, !busy)
+                                                            .on_hover_text(
+                                                                "Check GitHub Releases and auto-install the latest Setup",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            state.one_click_update_requested = true;
+                                                            need_root_repaint = true;
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                            let (st_text, st_color) = match &state.update_status {
+                                                UpdateStatus::Idle => (
+                                                    "Checks github.com/satyakiabhijit/MeetMate releases"
+                                                        .to_string(),
+                                                    TEXT_MUTED,
+                                                ),
+                                                UpdateStatus::Checking => (
+                                                    "Checking GitHub Releases...".to_string(),
+                                                    TEXT_MUTED,
+                                                ),
+                                                UpdateStatus::UpToDate(v) => (
+                                                    format!("You are on the latest version (v{v})."),
+                                                    LISTENING_GREEN,
+                                                ),
+                                                UpdateStatus::NoReleasesYet => (
+                                                    "No GitHub releases published yet.".to_string(),
+                                                    TEXT_MUTED,
+                                                ),
+                                                UpdateStatus::Available(info) => (
+                                                    format!(
+                                                        "New version {} ready ({:.1} MB) — click Update Now.",
+                                                        info.tag_name,
+                                                        info.asset.size as f64 / (1024.0 * 1024.0)
+                                                    ),
+                                                    LISTENING_GREEN,
+                                                ),
+                                                UpdateStatus::Downloading(tag) => (
+                                                    format!("Downloading {tag} Setup installer..."),
+                                                    THEM_SPEAKER,
+                                                ),
+                                                UpdateStatus::Installing(tag) => (
+                                                    format!("Launching {tag} Setup & restarting..."),
+                                                    LISTENING_GREEN,
+                                                ),
+                                                UpdateStatus::Error(err) => {
+                                                    (format!("Update check: {err}"), ERROR_RED)
+                                                }
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(st_text)
+                                                        .size(11.0)
+                                                        .color(st_color),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                    }
+
+                                    SettingsTab::Audio => {
+                                        // Card 3: Audio
+                                        settings_card(ui, "Audio", |ui| {
+                                    render_stream_row(ui, &state.them_status, state.paused);
+                                    ui.add_space(4.0);
+                                    render_stream_row(ui, &state.me_status, state.paused);
+                                    ui.add_space(8.0);
+
+                                    let level = if state.paused {
+                                        0.0
+                                    } else {
+                                        ((state.them_status.rms.max(state.me_status.rms)) * 5.5)
+                                            .clamp(0.0, 1.0)
+                                    };
+                                    let active = !state.paused
+                                        && (state.them_status.state == StreamState::Listening
+                                            || state.me_status.state == StreamState::Listening);
+
+                                    segmented_level_meter(ui, level, active, 20);
+                                    ui.add_space(8.0);
+
+                                    ui.horizontal_wrapped(|ui| {
+                                        let recording = state.wav_remaining_secs.is_some();
+                                        let btn_text = match state.wav_remaining_secs {
+                                            Some(rem) => format!("Recording {rem:.1}s..."),
+                                            None => "Save 10s WAV".to_string(),
+                                        };
+                                        let enabled = !recording && !state.paused;
+                                        if accent_button(ui, &btn_text, enabled)
+                                            .on_disabled_hover_text("Unpause to capture 10s WAV")
+                                            .clicked()
+                                        {
+                                            state.start_wav_requested = true;
+                                            need_root_repaint = true;
+                                        }
+
+                                        let sample_btn = egui::Button::new(
+                                            RichText::new("+ Sample")
+                                                .size(11.5)
+                                                .color(TEXT_PRIMARY),
+                                        )
+                                        .fill(with_alpha(ANSWER_CARD_BG, 220))
+                                        .stroke(Stroke::new(1.0, CARD_BORDER))
+                                        .corner_radius(CornerRadius::same(BUTTON_RADIUS));
+                                        if ui
+                                            .add(sample_btn)
+                                            .on_hover_text(
+                                                "Insert sample question & trigger answer test",
+                                            )
+                                            .clicked()
+                                        {
+                                            state.add_sample_requested = true;
+                                            need_root_repaint = true;
+                                        }
+                                    });
+
+                                    if let Some((them_path, me_path)) = &state.last_wav_paths {
+                                        ui.add_space(6.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "Them: {them_path}\nMe: {me_path}"
+                                                ))
+                                                .size(11.0)
+                                                .color(LISTENING_GREEN),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+
+                                        ui.add_space(SECTION_SPACING);
+
+                                        // Card 3B: Speakers & Headphone Guard
+                                        settings_card(ui, "Speakers & Headphones", |ui| {
+                                            let hp_status = classify_output_device_headphone_status(
+                                                &state.them_status.device_name,
+                                            );
+                                            let (hp_msg, hp_color) = match hp_status {
+                                                HeadphoneStatus::HeadphonesConnected => (
+                                                    "Headphones detected — source separation clean",
+                                                    LISTENING_GREEN,
+                                                ),
+                                                HeadphoneStatus::SpeakersDetected => (
+                                                    "Speakers detected — plug in headphones to stop echo",
+                                                    if state.headphones_override_confirmed {
+                                                        PAUSED_AMBER
+                                                    } else {
+                                                        ERROR_RED
+                                                    },
+                                                ),
+                                                HeadphoneStatus::Unverified => (
+                                                    "Verify headphones are worn to prevent mic bleed",
+                                                    PAUSED_AMBER,
+                                                ),
+                                            };
+                                            ui.label(RichText::new(hp_msg).size(11.5).color(hp_color));
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("Using 3.5mm headphones (override)")
+                                                        .size(11.5)
+                                                        .color(TEXT_MUTED),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if toggle_switch(
+                                                            ui,
+                                                            &mut state.headphones_override_confirmed,
+                                                        )
+                                                        .changed()
+                                                        {
+                                                            need_root_repaint = true;
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Mic speaker-echo lines removed: {}",
+                                                    state.echo_suppressed_count
+                                                ))
+                                                .size(11.0)
+                                                .color(TEXT_MUTED),
+                                            );
+
+                                            ui.add_space(6.0);
+                                            let (eng_txt, eng_col) = match &state.speaker_engine_state {
+                                                SpeakerEngineState::Ready { model_name } => (
+                                                    format!("Local CPU Embeddings: {model_name}"),
+                                                    LISTENING_GREEN,
+                                                ),
+                                                SpeakerEngineState::ModelMissing { expected_path } => (
+                                                    format!("Model missing: {expected_path}"),
+                                                    ERROR_RED,
+                                                ),
+                                                SpeakerEngineState::InitError(e) => (
+                                                    format!("Speaker engine: {e}"),
+                                                    PAUSED_AMBER,
+                                                ),
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(eng_txt).size(11.5).color(eng_col),
+                                                )
+                                                .wrap(),
+                                            );
+
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("Confidence:")
+                                                        .size(12.0)
+                                                        .color(TEXT_MUTED),
+                                                );
+                                                ui.spacing_mut().slider_width =
+                                                    (ui.available_width() - 150.0).max(70.0);
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut state.speaker_confidence_threshold,
+                                                            MIN_CONFIDENCE_THRESHOLD
+                                                                ..=MAX_CONFIDENCE_THRESHOLD,
+                                                        )
+                                                        .show_value(false),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    need_root_repaint = true;
+                                                }
+                                                value_chip(
+                                                    ui,
+                                                    &format!(
+                                                        "{:.2}",
+                                                        state.speaker_confidence_threshold
+                                                    ),
+                                                );
+                                            });
+
+                                            if !state.known_speakers.is_empty() {
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    RichText::new("Active Them Speakers (click line badge or edit):")
+                                                        .size(11.0)
+                                                        .color(TEXT_MUTED),
+                                                );
+                                                let speakers_snapshot = state.known_speakers.clone();
+                                                for (sid, mut name) in speakers_snapshot {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(format!("#{sid}:"))
+                                                                .size(11.5)
+                                                                .color(THEM_SPEAKER),
+                                                        );
+                                                        let resp = ui.add_sized(
+                                                            [180.0, 20.0],
+                                                            egui::TextEdit::singleline(&mut name),
+                                                        );
+                                                        if resp.changed() {
+                                                            state.rename_requests.push((sid, name));
+                                                            need_root_repaint = true;
+                                                        }
+                                                    });
+                                                }
+                                            }
+
+                                            ui.add_space(6.0);
+                                            if ui
+                                                .small_button("End Meeting / Delete Voice Embeddings")
+                                                .on_hover_text(
+                                                    "Clear transcript and delete all in-memory voice embeddings",
+                                                )
+                                                .clicked()
+                                            {
+                                                state.reset_speakers_requested = true;
+                                                need_root_repaint = true;
+                                            }
+                                        });
+                                    }
+                                }
+                            });
+                    });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Drag header to move • Drag edges to resize")
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            paint_resize_grip(ui);
+                        });
+                    });
+                });
+
+                if popup_ctx.input(|i| i.viewport().close_requested()) {
+                    if let Ok(mut state) = bridge.lock() {
+                        state.close_requested = true;
+                    }
+                    need_root_repaint = true;
+                }
+
+                if need_root_repaint {
+                    root_ctx.request_repaint();
+                }
+            },
+        );
+    }
+}
+
+fn render_model_combo(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    selected: &mut String,
+    models: &[ModelInfo],
+) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui(egui::vec2(88.0, 20.0), |ui| {
+            ui.label(RichText::new(label).size(12.0).color(TEXT_MUTED));
+        });
+        let combo_w = (ui.available_width() - 8.0).max(120.0);
+        egui::ComboBox::from_id_salt(id_salt)
+            .width(combo_w)
+            .selected_text(truncate_label(selected, 32))
+            .show_ui(ui, |ui| {
+                for m in models {
+                    ui.selectable_value(selected, m.id.clone(), &m.id);
+                }
+            });
+    });
+}
+
+fn render_stt_alert(ui: &mut egui::Ui, msg: &str, is_error: bool) {
+    let accent = if is_error { ERROR_RED } else { PAUSED_AMBER };
+    let text_color = if is_error {
+        Color32::from_rgb(0xFE, 0xCA, 0xCA)
+    } else {
+        Color32::from_rgb(0xFD, 0xE6, 0x8A)
+    };
+    Frame::new()
+        .fill(with_alpha(accent, 34))
+        .corner_radius(CornerRadius::same(10))
+        .stroke(Stroke::new(1.0, with_alpha(accent, 175)))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(RichText::new(msg).strong().color(text_color).size(11.5)).wrap(),
+            );
+        });
+}
+
+fn render_stt_status_line(ui: &mut egui::Ui, label: &str, state: &SttConnectionState) {
+    let (text, color) = match state {
+        SttConnectionState::NoApiKey => ("Waiting for API key".to_string(), TEXT_MUTED),
+        SttConnectionState::Connecting => ("Connecting...".to_string(), TEXT_MUTED),
+        SttConnectionState::Connected => ("Connected (Live)".to_string(), LISTENING_GREEN),
+        SttConnectionState::Rotating => ("Rotating session...".to_string(), THEM_SPEAKER),
+        SttConnectionState::RateLimited(r) => (format!("Rate limited: {r}"), PAUSED_AMBER),
+        SttConnectionState::AuthError(e) => (format!("Auth error: {e}"), ERROR_RED),
+        SttConnectionState::Reconnecting { attempt, reason } => (
+            format!("Reconnecting (#{attempt}): {}", truncate_label(reason, 24)),
+            PAUSED_AMBER,
+        ),
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!("{label} STT:"))
+                .size(11.5)
+                .color(TEXT_MUTED),
+        );
+        ui.label(RichText::new(text).size(11.5).color(color));
+    });
+}
+
+fn render_hotkeys_card(ui: &mut egui::Ui, hotkey_statuses: &[HotkeyRegistrationStatus]) {
+    settings_card(ui, "Hotkeys", |ui| {
+        for hk in hotkey_statuses {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{}:", hk.binding.action.label()))
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let c = if hk.registered {
+                        TEXT_PRIMARY
+                    } else {
+                        PAUSED_AMBER
+                    };
+                    let resp = ui.label(RichText::new(hk.binding.display()).size(12.0).color(c));
+                    if let Some(err) = &hk.error {
+                        resp.on_hover_text(err);
+                    }
+                });
+            });
+        }
+    });
+}
+
+fn render_capture_guard_card(
+    ui: &mut egui::Ui,
+    exclude_from_capture: &mut bool,
+    capture_status: &CaptureGuardStatus,
+) -> bool {
+    let mut changed = false;
+    settings_card(ui, "Capture Protection", |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Exclude from screen capture")
+                    .size(12.5)
+                    .color(TEXT_PRIMARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if toggle_switch(ui, exclude_from_capture).changed() {
+                    changed = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        for report in &capture_status.reports {
+            let short_label = if report.label.starts_with("Main") {
+                "Main Overlay"
+            } else {
+                "Settings Window"
+            };
+            let (status_str, color) = if report.is_ok() {
+                (
+                    format!("{short_label}: 0x{:02X} Applied", report.actual_affinity),
+                    LISTENING_GREEN,
+                )
+            } else if !capture_status.exclusion_enabled && report.applied && report.verified {
+                (
+                    format!("{short_label}: 0x{:02X} Visible", report.actual_affinity),
+                    PAUSED_AMBER,
+                )
+            } else {
+                (format!("{short_label}: Failed"), ERROR_RED)
+            };
+            ui.label(RichText::new(status_str).size(11.5).color(color));
+        }
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "OS affinity 0x{:02X} applied; verify invisibility in your meeting app.",
+                    EXPECTED_AFFINITY
+                ))
+                .size(11.0)
+                .color(TEXT_MUTED),
+            )
+            .wrap(),
+        );
+    });
+    changed
+}
+
+fn settings_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    Frame::new()
+        .fill(with_alpha(TRANSCRIPT_CARD_BG, 225))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .inner_margin(Margin::same(CARD_PADDING))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(title)
+                    .strong()
+                    .size(14.0)
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(CONTROL_SPACING);
+            add_contents(ui);
+        });
+}
+
+fn value_chip(ui: &mut egui::Ui, text: &str) {
+    Frame::new()
+        .fill(with_alpha(ANSWER_CARD_BG, 240))
+        .corner_radius(CornerRadius::same(BUTTON_RADIUS))
+        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(12.0).color(TEXT_PRIMARY));
+        });
+}
+
+fn render_stream_row(ui: &mut egui::Ui, status: &AudioStreamStatus, paused: bool) {
+    let (label, color) = match status.source {
+        AudioSource::Them => ("Output (Them):", THEM_SPEAKER),
+        AudioSource::Me => ("Microphone (Me):", ME_SPEAKER),
+    };
+    let detail = match &status.state {
+        StreamState::Listening => format!(
+            "{} ({} Hz, {} ch)",
+            truncate_label(&status.device_name, 24),
+            status.sample_rate,
+            status.channels
+        ),
+        StreamState::Starting => "Starting...".to_string(),
+        StreamState::Reconnecting(_) => "Reconnecting...".to_string(),
+        StreamState::Unavailable(err) => format!("Unavailable: {}", truncate_label(err, 22)),
+    };
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(label).strong().size(12.0).color(color));
+        let text_color = if paused { TEXT_MUTED } else { TEXT_PRIMARY };
+        ui.label(RichText::new(detail).size(12.0).color(text_color));
+    });
+}
+
+fn status_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    dot_color: Color32,
+    fill: Color32,
+    text_color: Color32,
+) {
+    Frame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(PILL_RADIUS))
+        .stroke(Stroke::new(1.0, with_alpha(dot_color, 130)))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(7.0, 10.0), Sense::hover());
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 3.2, dot_color);
+                ui.label(RichText::new(label).strong().size(11.5).color(text_color));
+            });
+        });
+}
+
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        text.to_string()
+    } else {
+        let prefix: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{prefix}…")
+    }
+}
+
+fn detect_resize_direction(ctx: &egui::Context, rect: Rect) -> Option<ResizeDirection> {
+    let pos: Pos2 = ctx.input(|i| i.pointer.hover_pos())?;
+    if !rect.expand(2.0).contains(pos) {
+        return None;
+    }
+
+    let left = pos.x - rect.left() <= RESIZE_BORDER;
+    let right = rect.right() - pos.x <= RESIZE_BORDER;
+    let top = pos.y - rect.top() <= RESIZE_BORDER;
+    let bottom = rect.bottom() - pos.y <= RESIZE_BORDER;
+
+    let left_c = pos.x - rect.left() <= RESIZE_CORNER;
+    let right_c = rect.right() - pos.x <= RESIZE_CORNER;
+    let top_c = pos.y - rect.top() <= RESIZE_CORNER;
+    let bottom_c = rect.bottom() - pos.y <= RESIZE_CORNER;
+
+    if top_c && left_c && (top || left) {
+        Some(ResizeDirection::NorthWest)
+    } else if top_c && right_c && (top || right) {
+        Some(ResizeDirection::NorthEast)
+    } else if bottom_c && left_c && (bottom || left) {
+        Some(ResizeDirection::SouthWest)
+    } else if bottom_c && right_c && (bottom || right) {
+        Some(ResizeDirection::SouthEast)
+    } else if left {
+        Some(ResizeDirection::West)
+    } else if right {
+        Some(ResizeDirection::East)
+    } else if top {
+        Some(ResizeDirection::North)
+    } else if bottom {
+        Some(ResizeDirection::South)
+    } else {
+        None
+    }
+}
+
+fn resize_cursor(dir: ResizeDirection) -> CursorIcon {
+    match dir {
+        ResizeDirection::North | ResizeDirection::South => CursorIcon::ResizeVertical,
+        ResizeDirection::East | ResizeDirection::West => CursorIcon::ResizeHorizontal,
+        ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::ResizeNwSe,
+        ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::ResizeNeSw,
+    }
+}
+
+fn spawn_update_check(
+    tokio_handle: &tokio::runtime::Handle,
+    tx: mpsc::Sender<UpdateStatus>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+    install_if_available: bool,
+) {
+    tokio_handle.spawn(async move {
+        match updater::check_for_update().await {
+            Ok(UpdateCheckOutcome::UpToDate { current }) => {
+                let _ = tx.send(UpdateStatus::UpToDate(current)).await;
+                repaint();
+            }
+            Ok(UpdateCheckOutcome::NoReleasesYet) => {
+                let _ = tx.send(UpdateStatus::NoReleasesYet).await;
+                repaint();
+            }
+            Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                if install_if_available {
+                    let tag = info.tag_name.clone();
+                    let _ = tx.send(UpdateStatus::Downloading(tag.clone())).await;
+                    repaint();
+                    match updater::download_and_stage_update(&info).await {
+                        Ok(()) => {
+                            let _ = tx.send(UpdateStatus::Installing(tag)).await;
+                        }
+                        Err(err) => {
+                            let _ = tx.send(UpdateStatus::Error(err)).await;
+                        }
+                    }
+                    repaint();
+                } else {
+                    let _ = tx.send(UpdateStatus::Available(info)).await;
+                    repaint();
+                }
+            }
+            Err(err) => {
+                let _ = tx.send(UpdateStatus::Error(err)).await;
+                repaint();
+            }
+        }
+    });
+}
+
+fn spawn_one_click_install(
+    tokio_handle: &tokio::runtime::Handle,
+    info: updater::ReleaseInfo,
+    tx: mpsc::Sender<UpdateStatus>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+) {
+    tokio_handle.spawn(async move {
+        let tag = info.tag_name.clone();
+        match updater::download_and_stage_update(&info).await {
+            Ok(()) => {
+                let _ = tx.send(UpdateStatus::Installing(tag)).await;
+            }
+            Err(err) => {
+                let _ = tx.send(UpdateStatus::Error(err)).await;
+            }
+        }
+        repaint();
+    });
+}

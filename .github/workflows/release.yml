@@ -1,0 +1,116 @@
+name: Build & Release Windows Setup
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag (e.g. v0.1.1) to publish a GitHub Release"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-setup:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo & sherpa-onnx artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Download local speaker embedding ONNX model
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "models" | Out-Null
+          $model = "models\wespeaker_en_voxceleb_CAM++.onnx"
+          if (-not (Test-Path $model)) {
+            Invoke-WebRequest -Uri "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_CAM++.onnx" -OutFile $model
+          }
+
+      - name: Determine release version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = ""
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          } elseif ("${{ inputs.release_tag }}" -ne "") {
+            $tag = "${{ inputs.release_tag }}"
+          } else {
+            $toml = Get-Content Cargo.toml -Raw
+            if ($toml -match 'version\s*=\s*"([^"]+)"') {
+              $tag = "v$($Matches[1])"
+            } else {
+              $tag = "v0.1.0"
+            }
+          }
+          $clean = $tag.TrimStart('v', 'V')
+          if ("${{ github.ref_type }}" -eq "tag" -or "${{ inputs.release_tag }}" -ne "") {
+            (Get-Content Cargo.toml -Raw) -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$clean`"" | Set-Content Cargo.toml -NoNewline
+          }
+          Write-Output "tag=$tag" >> $env:GITHUB_OUTPUT
+          Write-Output "version=$clean" >> $env:GITHUB_OUTPUT
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Ensure Inno Setup is installed
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build MeetMate Windows Setup installer
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $iscc = (Get-Command iscc -ErrorAction Stop).Source
+          }
+          & $iscc "/DMyAppVersion=${{ steps.ver.outputs.version }}" "installer\MeetMate.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-FileHash "installer\Output\MeetMate-Setup-${{ steps.ver.outputs.version }}.exe" -Algorithm SHA256 | Out-File "installer\Output\SHA256SUMS.txt"
+
+      - name: Upload installer build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MeetMate-Setup-${{ steps.ver.outputs.tag }}
+          path: |
+            installer/Output/MeetMate-Setup-*.exe
+            installer/Output/SHA256SUMS.txt
+            target/release/meeting-copilot.exe
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag' || inputs.release_tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: MeetMate ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            installer/Output/MeetMate-Setup-*.exe
+            installer/Output/SHA256SUMS.txt
+            target/release/meeting-copilot.exe
