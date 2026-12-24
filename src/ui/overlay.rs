@@ -1710,21 +1710,7 @@ impl OverlayApp {
                 );
             }
 
-            let (pill_label, dot_col, pill_fill, pill_txt) = if !self.exclude_from_capture {
-                (
-                    if width < 385.0 { "Vis" } else { "Visible" },
-                    ERROR_RED,
-                    with_alpha(ERROR_RED, 45),
-                    Color32::WHITE,
-                )
-            } else if !self.capture_status.all_protected {
-                (
-                    if width < 385.0 { "Risk" } else { "Unprotected" },
-                    ERROR_RED,
-                    with_alpha(ERROR_RED, 45),
-                    Color32::WHITE,
-                )
-            } else if self.paused {
+            let (pill_label, dot_col, pill_fill, pill_txt) = if self.paused {
                 (
                     "Paused",
                     PAUSED_AMBER,
@@ -1733,7 +1719,7 @@ impl OverlayApp {
                 )
             } else if self.is_listening() {
                 (
-                    if width < 385.0 { "Live" } else { "Listening" },
+                    if width < 430.0 { "Live" } else { "Listening" },
                     LISTENING_GREEN,
                     with_alpha(LISTENING_GREEN, 32),
                     Color32::from_rgb(0xBB, 0xF7, 0xD0),
@@ -1754,11 +1740,47 @@ impl OverlayApp {
                 dot_col,
                 pill_fill,
                 pill_txt,
-                &format!("Click to pause/resume ({pause_key})"),
+                &format!("Click to pause/resume listening ({pause_key})"),
             );
             if status_resp.clicked() {
                 self.set_paused(!self.paused);
             }
+
+            let vis_hovered = if !self.exclude_from_capture || !self.capture_status.all_protected {
+                let (vis_lbl, vis_tip) = if !self.exclude_from_capture {
+                    (
+                        if width < 430.0 { "Vis" } else { "Visible" },
+                        "Screenshot Debug Mode is ON (visible to capture) — click to re-enable stealth",
+                    )
+                } else {
+                    (
+                        if width < 430.0 { "Risk" } else { "Unprotected" },
+                        "Capture exclusion attention required — click to open Stealth Settings",
+                    )
+                };
+                let vis_resp = clickable_status_pill(
+                    ui,
+                    vis_lbl,
+                    ERROR_RED,
+                    with_alpha(ERROR_RED, 45),
+                    Color32::WHITE,
+                    vis_tip,
+                );
+                if vis_resp.clicked() {
+                    if !self.exclude_from_capture {
+                        self.exclude_from_capture = true;
+                        self.needs_affinity_recheck = true;
+                        if let Ok(mut bridge) = self.settings_bridge.lock() {
+                            bridge.exclude_from_capture = true;
+                        }
+                    } else {
+                        self.show_settings = true;
+                    }
+                }
+                vis_resp.hovered()
+            } else {
+                false
+            };
 
             if width >= 430.0 {
                 let sep_rect = ui.allocate_exact_size(egui::vec2(1.0, 20.0), Sense::hover()).0;
@@ -1883,6 +1905,7 @@ impl OverlayApp {
                 .inner;
 
             let nav_hovered = status_resp.hovered()
+                || vis_hovered
                 || ans_resp.hovered()
                 || ss_resp.hovered();
             (left_end, right_start, nav_hovered)
@@ -2343,16 +2366,29 @@ impl OverlayApp {
             });
             ui.add_space(6.0);
 
-            // Reserve explicit space for divider + Q&A metadata footer so bottom text never clips
+            // Split Q&A body and footer by exact coordinates so the footer never clips at the bottom.
+            let body_avail = ui.available_rect_before_wrap();
             let has_footer_meta = current_answer.is_some();
             let meta_footer_h = if has_footer_meta { 28.0 } else { 0.0 };
-            let scroll_h = (ui.available_height() - meta_footer_h).max(24.0);
+            let footer_gap = if has_footer_meta { 4.0 } else { 0.0 };
+            let scroll_h = (body_avail.height() - meta_footer_h - footer_gap).max(24.0);
+            let scroll_rect = Rect::from_min_size(
+                body_avail.min,
+                egui::vec2(body_avail.width(), scroll_h),
+            );
+            let meta_rect = Rect::from_min_max(
+                Pos2::new(body_avail.left(), (scroll_rect.bottom() + footer_gap).min(body_avail.bottom())),
+                body_avail.right_bottom(),
+            );
+            ui.allocate_rect(body_avail, Sense::hover());
 
+            let mut scroll_ui = ui.new_child(egui::UiBuilder::new().max_rect(scroll_rect));
+            scroll_ui.set_clip_rect(scroll_rect);
             egui::ScrollArea::vertical()
                 .id_salt("answer_scroll")
                 .max_height(scroll_h)
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
+                .show(&mut scroll_ui, |ui| {
                     ui.set_width(ui.available_width());
                     match &current_answer {
                         None => {
@@ -2522,17 +2558,16 @@ impl OverlayApp {
                 });
 
             if let Some(entry) = &current_answer {
-                let card_w = ui.available_width();
-                ui.add_space(4.0);
-                let div_r = ui
-                    .allocate_exact_size(egui::vec2(card_w, 1.0), Sense::hover())
-                    .0;
-                ui.painter().line_segment(
-                    [div_r.left_center(), div_r.right_center()],
+                let mut meta_ui = ui.new_child(egui::UiBuilder::new().max_rect(meta_rect));
+                meta_ui.set_clip_rect(meta_rect);
+                let card_w = meta_rect.width();
+                meta_ui.painter().line_segment(
+                    [meta_rect.left_top(), meta_rect.right_top()],
                     Stroke::new(1.0, with_alpha(CARD_BORDER, 110)),
                 );
-                ui.add_space(3.0);
-                ui.horizontal(|ui| {
+                let text_rect = meta_rect.shrink2(egui::vec2(0.0, 2.0));
+                let mut row_ui = meta_ui.new_child(egui::UiBuilder::new().max_rect(text_rect));
+                row_ui.horizontal_centered(|ui| {
                     let left_meta = format!("Answer · {}", entry.created_at_label);
                     ui.label(RichText::new(left_meta).size(11.5).color(TEXT_MUTED));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
