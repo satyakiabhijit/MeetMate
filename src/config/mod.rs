@@ -99,6 +99,7 @@ pub struct AppConfig {
     pub speaker_confidence_threshold: f32,
     pub require_headphones: bool,
     pub headphones_override_confirmed: bool,
+    pub show_in_taskbar: bool,
     pub hotkeys: Vec<HotkeyBinding>,
 }
 
@@ -120,6 +121,7 @@ impl Default for AppConfig {
             speaker_confidence_threshold: 0.56,
             require_headphones: true,
             headphones_override_confirmed: false,
+            show_in_taskbar: false,
             hotkeys: vec![
                 HotkeyBinding {
                     action: HotkeyAction::ToggleVisibility,
@@ -245,6 +247,7 @@ mod tests {
         cfg.context_notes = "Staff Rust & ML engineer with 7 years experience.".to_string();
         cfg.overlay_opacity = 0.72;
         cfg.speaker_confidence_threshold = 0.62;
+        cfg.show_in_taskbar = true;
 
         let dir = std::env::temp_dir().join("meetmate_cfg_unit_test");
         let path = dir.join("config.json");
@@ -255,6 +258,7 @@ mod tests {
         assert_eq!(loaded.context_notes, cfg.context_notes);
         assert!((loaded.overlay_opacity - 0.72).abs() < 1e-6);
         assert!((loaded.speaker_confidence_threshold - 0.62).abs() < 1e-6);
+        assert!(loaded.show_in_taskbar);
 
         // Partial older JSON from an earlier version still preserves context and fills defaults.
         let partial: AppConfig =
@@ -262,6 +266,7 @@ mod tests {
                 .expect("partial deserialize");
         assert_eq!(partial.context_notes, "Keep this across updates");
         assert_eq!(partial.font_size, 16.0);
+        assert!(!partial.show_in_taskbar);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

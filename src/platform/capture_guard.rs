@@ -8,7 +8,13 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 #[cfg(windows)]
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+};
+#[cfg(windows)]
 use windows::Win32::System::Threading::GetCurrentProcessId;
+#[cfg(windows)]
+use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GetClassNameW, GetWindow, GetWindowDisplayAffinity,
@@ -110,6 +116,73 @@ impl CaptureGuardStatus {
 /// or owned top-level window belonging to the current process.
 pub fn enforce_and_verify(known_windows: &[(isize, String)]) -> CaptureGuardStatus {
     set_capture_exclusion(known_windows, true)
+}
+
+/// Show or hide the application's top-level windows on the Windows taskbar.
+pub fn set_taskbar_visibility(known_windows: &[(isize, String)], show_in_taskbar: bool) {
+    #[cfg(windows)]
+    {
+        set_taskbar_visibility_windows(known_windows, show_in_taskbar);
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (known_windows, show_in_taskbar);
+    }
+}
+
+#[cfg(windows)]
+fn set_taskbar_visibility_windows(known_windows: &[(isize, String)], show_in_taskbar: bool) {
+    let mut targets: Vec<isize> = Vec::new();
+    let mut seen: HashSet<isize> = HashSet::new();
+
+    for (hwnd, _) in known_windows {
+        if *hwnd != 0 && seen.insert(*hwnd) {
+            targets.push(*hwnd);
+        }
+    }
+
+    let known_set = seen.clone();
+    for (hwnd, _) in discover_process_windows(&known_set) {
+        if hwnd != 0 && seen.insert(hwnd) {
+            targets.push(hwnd);
+        }
+    }
+
+    if targets.is_empty() {
+        return;
+    }
+
+    // SAFETY: UI thread is typically already STA; ignore RPC_E_CHANGED_MODE if initialized differently.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    // SAFETY: Standard Shell COM TaskbarList instantiation + HrInit on the UI thread.
+    let Ok(taskbar): windows::core::Result<ITaskbarList> =
+        (unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_ALL) })
+    else {
+        return;
+    };
+    if unsafe { taskbar.HrInit() }.is_err() {
+        return;
+    }
+
+    for hwnd_raw in targets {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        // SAFETY: Valid top-level window handle belonging to our process.
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            continue;
+        }
+        if show_in_taskbar {
+            let is_known = known_set.contains(&hwnd_raw);
+            let has_owner = unsafe { GetWindow(hwnd, GW_OWNER) }
+                .map(|h| h.0 as isize != 0)
+                .unwrap_or(false);
+            if is_known || !has_owner {
+                let _ = unsafe { taskbar.AddTab(hwnd) };
+            }
+        } else {
+            let _ = unsafe { taskbar.DeleteTab(hwnd) };
+        }
+    }
 }
 
 /// Apply `WDA_EXCLUDEFROMCAPTURE` (when `exclude == true`) or `WDA_NONE` (when `exclude == false`,

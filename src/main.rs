@@ -38,6 +38,7 @@ fn main() -> eframe::Result<()> {
         .with_decorations(false)
         .with_transparent(true)
         .with_resizable(true)
+        .with_taskbar(config.show_in_taskbar)
         .with_window_level(egui::WindowLevel::AlwaysOnTop);
     if let Some(icon) = app_icon {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));

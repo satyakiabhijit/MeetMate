@@ -75,6 +75,7 @@ struct SettingsBridge {
     overlay_opacity: f32,
     font_size: f32,
     exclude_from_capture: bool,
+    show_in_taskbar: bool,
     gemini_key_draft: String,
     show_gemini_key: bool,
     groq_key_draft: String,
@@ -140,6 +141,7 @@ pub struct OverlayApp {
     paused: bool,
     paused_flag: Arc<AtomicBool>,
     show_settings: bool,
+    settings_viewport_taskbar: bool,
     exclude_from_capture: bool,
     capture_status: CaptureGuardStatus,
     last_affinity_check: Instant,
@@ -301,6 +303,7 @@ impl OverlayApp {
             overlay_opacity: config.overlay_opacity,
             font_size: config.font_size,
             exclude_from_capture: true,
+            show_in_taskbar: config.show_in_taskbar,
             gemini_key_draft: gemini_api_key.clone(),
             show_gemini_key: false,
             groq_key_draft: groq_api_key.clone(),
@@ -353,6 +356,8 @@ impl OverlayApp {
             hotkey_statuses: hotkey_statuses.clone(),
         }));
 
+        let settings_viewport_taskbar = config.show_in_taskbar;
+
         Self {
             config,
             config_dirty: false,
@@ -366,6 +371,7 @@ impl OverlayApp {
             paused: true,
             paused_flag,
             show_settings: false,
+            settings_viewport_taskbar,
             exclude_from_capture: true,
             capture_status,
             last_affinity_check: Instant::now(),
@@ -416,6 +422,7 @@ impl OverlayApp {
             .unwrap_or_default();
         let status =
             platform::capture_guard::set_capture_exclusion(&known, self.exclude_from_capture);
+        platform::capture_guard::set_taskbar_visibility(&known, self.config.show_in_taskbar);
 
         if !status.all_protected && self.capture_status.all_protected {
             tracing::warn!(
@@ -1013,6 +1020,11 @@ impl OverlayApp {
                 self.exclude_from_capture = bridge.exclude_from_capture;
                 self.needs_affinity_recheck = true;
             }
+            if bridge.show_in_taskbar != self.config.show_in_taskbar {
+                self.config.show_in_taskbar = bridge.show_in_taskbar;
+                self.config_dirty = true;
+                self.needs_affinity_recheck = true;
+            }
             if bridge.refresh_models_requested {
                 bridge.refresh_models_requested = false;
                 let _ = self
@@ -1352,6 +1364,8 @@ impl eframe::App for OverlayApp {
 
         if self.show_settings {
             self.render_settings_window(&ctx);
+        } else {
+            self.settings_viewport_taskbar = self.config.show_in_taskbar;
         }
     }
 }
@@ -2196,6 +2210,7 @@ impl OverlayApp {
                 .with_min_inner_size([350.0, 360.0])
                 .with_decorations(false)
                 .with_transparent(true)
+                .with_taskbar(self.settings_viewport_taskbar)
                 .with_window_level(WindowLevel::AlwaysOnTop),
             move |ui, _class| {
                 let popup_ctx = ui.ctx().clone();
@@ -2715,6 +2730,7 @@ impl OverlayApp {
                                         if render_capture_guard_card(
                                             ui,
                                             &mut state.exclude_from_capture,
+                                            &mut state.show_in_taskbar,
                                             &state.capture_status,
                                         ) {
                                             need_root_repaint = true;
@@ -3211,6 +3227,7 @@ fn render_hotkeys_card(ui: &mut egui::Ui, hotkey_statuses: &[HotkeyRegistrationS
 fn render_capture_guard_card(
     ui: &mut egui::Ui,
     exclude_from_capture: &mut bool,
+    show_in_taskbar: &mut bool,
     capture_status: &CaptureGuardStatus,
 ) -> bool {
     let mut changed = false;
@@ -3227,6 +3244,27 @@ fn render_capture_guard_card(
                 }
             });
         });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Show in Windows taskbar")
+                    .size(12.5)
+                    .color(TEXT_PRIMARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if toggle_switch(ui, show_in_taskbar).changed() {
+                    changed = true;
+                }
+            });
+        });
+        ui.add(
+            egui::Label::new(
+                RichText::new("When OFF, use Alt+Shift+O to show/hide MeetMate.")
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+            )
+            .wrap(),
+        );
         ui.add_space(4.0);
         for report in &capture_status.reports {
             let short_label = if report.label.starts_with("Main") {
