@@ -100,6 +100,8 @@ pub struct AppConfig {
     pub require_headphones: bool,
     pub headphones_override_confirmed: bool,
     pub show_in_taskbar: bool,
+    pub prevent_focus_steal: bool,
+    pub cursor_undetectable: bool,
     pub export_dir: Option<String>,
     pub hotkeys: Vec<HotkeyBinding>,
 }
@@ -123,6 +125,8 @@ impl Default for AppConfig {
             require_headphones: true,
             headphones_override_confirmed: false,
             show_in_taskbar: false,
+            prevent_focus_steal: true,
+            cursor_undetectable: true,
             export_dir: None,
             hotkeys: vec![
                 HotkeyBinding {
@@ -279,6 +283,8 @@ mod tests {
         assert_eq!(partial.context_notes, "Keep this across updates");
         assert_eq!(partial.font_size, 16.0);
         assert!(!partial.show_in_taskbar);
+        assert!(partial.prevent_focus_steal);
+        assert!(partial.cursor_undetectable);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

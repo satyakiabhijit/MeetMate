@@ -83,6 +83,8 @@ struct SettingsBridge {
     font_size: f32,
     exclude_from_capture: bool,
     show_in_taskbar: bool,
+    prevent_focus_steal: bool,
+    cursor_undetectable: bool,
     gemini_key_draft: String,
     show_gemini_key: bool,
     show_gemini_key_guide: bool,
@@ -333,6 +335,8 @@ impl OverlayApp {
             font_size: config.font_size,
             exclude_from_capture: true,
             show_in_taskbar: config.show_in_taskbar,
+            prevent_focus_steal: config.prevent_focus_steal,
+            cursor_undetectable: config.cursor_undetectable,
             gemini_key_draft: gemini_api_key.clone(),
             show_gemini_key: false,
             show_gemini_key_guide: false,
@@ -472,6 +476,12 @@ impl OverlayApp {
         let status =
             platform::capture_guard::set_capture_exclusion(&known, self.exclude_from_capture);
         platform::capture_guard::set_taskbar_visibility(&known, self.config.show_in_taskbar);
+        if let Some(hwnd) = self.root_hwnd {
+            platform::capture_guard::set_no_activate_mode(
+                hwnd,
+                self.config.prevent_focus_steal && self.editing_turn_id.is_none(),
+            );
+        }
 
         if !status.all_protected && self.capture_status.all_protected {
             tracing::warn!(
@@ -1143,6 +1153,15 @@ impl OverlayApp {
                 self.config_dirty = true;
                 self.needs_affinity_recheck = true;
             }
+            if bridge.prevent_focus_steal != self.config.prevent_focus_steal {
+                self.config.prevent_focus_steal = bridge.prevent_focus_steal;
+                self.config_dirty = true;
+                self.needs_affinity_recheck = true;
+            }
+            if bridge.cursor_undetectable != self.config.cursor_undetectable {
+                self.config.cursor_undetectable = bridge.cursor_undetectable;
+                self.config_dirty = true;
+            }
             if bridge.refresh_models_requested {
                 bridge.refresh_models_requested = false;
                 let _ = self
@@ -1322,6 +1341,8 @@ impl OverlayApp {
                 bridge.font_size = self.config.font_size;
                 bridge.exclude_from_capture = true;
                 bridge.show_in_taskbar = self.config.show_in_taskbar;
+                bridge.prevent_focus_steal = self.config.prevent_focus_steal;
+                bridge.cursor_undetectable = self.config.cursor_undetectable;
                 bridge.language_draft = self.config.language_code.clone();
                 bridge.answer_provider = self.config.answer_provider;
                 bridge.google_primary_model = self.config.google_primary_model.clone();
@@ -1478,7 +1499,9 @@ impl eframe::App for OverlayApp {
         let outer_rect = ui.max_rect();
         let resize_dir = detect_resize_direction(&ctx, outer_rect);
         if let Some(dir) = resize_dir {
-            ctx.set_cursor_icon(resize_cursor(dir));
+            if !self.config.cursor_undetectable {
+                ctx.set_cursor_icon(resize_cursor(dir));
+            }
             if ctx.input(|i| i.pointer.primary_pressed()) {
                 ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
             }
@@ -1551,6 +1574,17 @@ impl eframe::App for OverlayApp {
             self.render_settings_window(&ctx);
         } else {
             self.settings_viewport_taskbar = self.config.show_in_taskbar;
+        }
+
+        if let Some(hwnd) = self.root_hwnd {
+            platform::capture_guard::set_no_activate_mode(
+                hwnd,
+                self.config.prevent_focus_steal && self.editing_turn_id.is_none(),
+            );
+        }
+
+        if self.config.cursor_undetectable {
+            ctx.output_mut(|o| o.cursor_icon = CursorIcon::Default);
         }
     }
 }
@@ -1836,7 +1870,7 @@ impl OverlayApp {
                             icon_button(ui, HeaderIcon::Move, "Drag to move MeetMate overlay")
                                 .interact(Sense::click_and_drag());
                         right_start = right_start.min(move_resp.rect.left());
-                        if move_resp.hovered() {
+                        if move_resp.hovered() && !self.config.cursor_undetectable {
                             ctx.set_cursor_icon(CursorIcon::Grab);
                         }
                         if move_resp.drag_started_by(egui::PointerButton::Primary) {
@@ -1867,7 +1901,10 @@ impl OverlayApp {
                 ui.scope_id().with("header_drag"),
                 Sense::click_and_drag(),
             );
-            if drag_sense.hovered() && !ctx.egui_is_using_pointer() {
+            if drag_sense.hovered()
+                && !ctx.egui_is_using_pointer()
+                && !self.config.cursor_undetectable
+            {
                 ctx.set_cursor_icon(CursorIcon::Grab);
             }
             if drag_sense.drag_started_by(egui::PointerButton::Primary) {
@@ -2916,10 +2953,16 @@ impl OverlayApp {
             move |ui, _class| {
                 let popup_ctx = ui.ctx().clone();
                 configure_settings_visuals(&popup_ctx);
+                let cursor_lock = bridge
+                    .lock()
+                    .map(|s| s.cursor_undetectable)
+                    .unwrap_or(false);
 
                 let resize_dir = detect_resize_direction(&popup_ctx, ui.max_rect());
                 if let Some(dir) = resize_dir {
-                    popup_ctx.set_cursor_icon(resize_cursor(dir));
+                    if !cursor_lock {
+                        popup_ctx.set_cursor_icon(resize_cursor(dir));
+                    }
                     if popup_ctx.input(|i| i.pointer.primary_pressed()) {
                         popup_ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
                     }
@@ -3011,7 +3054,7 @@ impl OverlayApp {
                             ui.scope_id().with("settings_drag"),
                             Sense::click_and_drag(),
                         );
-                        if drag.hovered() && !popup_ctx.egui_is_using_pointer() {
+                        if drag.hovered() && !popup_ctx.egui_is_using_pointer() && !cursor_lock {
                             popup_ctx.set_cursor_icon(CursorIcon::Grab);
                         }
                         if drag.drag_started_by(egui::PointerButton::Primary) {
@@ -3257,11 +3300,13 @@ impl OverlayApp {
 
                                         ui.add_space(12.0);
 
-                                        // Capture Protection card
+                                        // Stealth & Capture Protection card
                                         if render_capture_guard_card(
                                             ui,
                                             &mut state.exclude_from_capture,
                                             &mut state.show_in_taskbar,
+                                            &mut state.prevent_focus_steal,
+                                            &mut state.cursor_undetectable,
                                             &state.capture_status,
                                         ) {
                                             need_root_repaint = true;
@@ -4157,6 +4202,10 @@ impl OverlayApp {
                 if need_root_repaint {
                     root_ctx.request_repaint();
                 }
+
+                if bridge.lock().map(|s| s.cursor_undetectable).unwrap_or(false) {
+                    popup_ctx.output_mut(|o| o.cursor_icon = CursorIcon::Default);
+                }
             },
         );
     }
@@ -4422,10 +4471,34 @@ fn render_hotkeys_card(ui: &mut egui::Ui, hotkey_statuses: &[HotkeyRegistrationS
     );
 }
 
+fn render_stealth_toggle_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    value: &mut bool,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        let label_w = (ui.available_width() - 52.0).max(120.0);
+        ui.allocate_ui(egui::vec2(label_w, 0.0), |ui| {
+            ui.label(RichText::new(title).size(13.0).color(TEXT_PRIMARY));
+            ui.add(egui::Label::new(RichText::new(subtitle).size(11.5).color(TEXT_MUTED)).wrap());
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if toggle_switch(ui, value).changed() {
+                changed = true;
+            }
+        });
+    });
+    changed
+}
+
 fn render_capture_guard_card(
     ui: &mut egui::Ui,
     exclude_from_capture: &mut bool,
     show_in_taskbar: &mut bool,
+    prevent_focus_steal: &mut bool,
+    cursor_undetectable: &mut bool,
     capture_status: &CaptureGuardStatus,
 ) -> bool {
     let mut changed = false;
@@ -4433,22 +4506,18 @@ fn render_capture_guard_card(
         ui,
         HeaderIcon::Shield,
         PRIMARY_ACCENT,
-        "Capture Protection",
-        Some("Prevent MeetMate from being captured or screenshotted"),
+        "Stealth & Capture Protection",
+        Some("Control screen-share invisibility, taskbar visibility, focus behavior, and cursor"),
         |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Exclude from screen capture")
-                        .size(13.0)
-                        .color(TEXT_PRIMARY),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if toggle_switch(ui, exclude_from_capture).changed() {
-                        changed = true;
-                    }
-                });
-            });
-            ui.add_space(8.0);
+            if render_stealth_toggle_row(
+                ui,
+                "Invisible on Screen Share",
+                "Applies WDA_EXCLUDEFROMCAPTURE so screen shares and screenshots omit MeetMate",
+                exclude_from_capture,
+            ) {
+                changed = true;
+            }
+            ui.add_space(6.0);
 
             // Recessed aggregate status banner matching mockup
             let (dot_col, summary_lbl, summary_col, detail_txt) = if !capture_status.exclusion_enabled {
@@ -4533,27 +4602,46 @@ fn render_capture_guard_card(
                     });
                 });
 
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Show in Windows taskbar")
-                        .size(13.0)
-                        .color(TEXT_SECONDARY),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if toggle_switch(ui, show_in_taskbar).changed() {
-                        changed = true;
-                    }
-                });
-            });
-            ui.add_space(4.0);
+            ui.add_space(10.0);
+            let mut hidden_in_taskbar = !*show_in_taskbar;
+            if render_stealth_toggle_row(
+                ui,
+                "Invisible in Taskbar & Alt+Tab",
+                "Hides MeetMate from Windows Taskbar and Alt+Tab switcher (use Alt+Shift+O to show/hide)",
+                &mut hidden_in_taskbar,
+            ) {
+                *show_in_taskbar = !hidden_in_taskbar;
+                changed = true;
+            }
+
+            ui.add_space(8.0);
+            if render_stealth_toggle_row(
+                ui,
+                "Invisible to Tab Switching (No Focus Steal)",
+                "Keeps your browser or meeting window active when clicking or scrolling MeetMate (WS_EX_NOACTIVATE)",
+                prevent_focus_steal,
+            ) {
+                changed = true;
+            }
+
+            ui.add_space(8.0);
+            if render_stealth_toggle_row(
+                ui,
+                "Cursor Undetectability",
+                "Keeps the pointer shape unchanged while hovering, clicking, resizing, or adjusting settings",
+                cursor_undetectable,
+            ) {
+                changed = true;
+            }
+
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 paint_outline_icon(ui, HeaderIcon::Info, BUTTON_HOVER);
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "If you still see the app in screen share, please verify in your meeting app. When taskbar is OFF, use Alt+Shift+O to show/hide.",
+                            "Verify screen-share visibility in your meeting app. Note: Task Manager hiding is not supported safely on Windows (MeetMate.exe remains listed under Processes).",
                         )
                         .size(12.0)
                         .color(TEXT_MUTED),

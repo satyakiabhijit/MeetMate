@@ -17,9 +17,11 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GetClassNameW, GetWindow, GetWindowDisplayAffinity,
-    GetWindowThreadProcessId, IsWindowVisible, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowDisplayAffinity,
+    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 #[cfg(windows)]
 use windows::core::BOOL;
@@ -177,11 +179,57 @@ fn set_taskbar_visibility_windows(known_windows: &[(isize, String)], show_in_tas
                 .map(|h| h.0 as isize != 0)
                 .unwrap_or(false);
             if is_known || !has_owner {
+                update_ex_style_bits(hwnd, WS_EX_APPWINDOW.0 as isize, WS_EX_TOOLWINDOW.0 as isize);
                 let _ = unsafe { taskbar.AddTab(hwnd) };
             }
         } else {
+            update_ex_style_bits(hwnd, WS_EX_TOOLWINDOW.0 as isize, WS_EX_APPWINDOW.0 as isize);
             let _ = unsafe { taskbar.DeleteTab(hwnd) };
         }
+    }
+}
+
+/// Apply or remove `WS_EX_NOACTIVATE` on a window so clicking it does not steal foreground
+/// focus or trigger tab-switch / blur detection in background meeting or browser windows.
+pub fn set_no_activate_mode(hwnd_raw: isize, enabled: bool) {
+    #[cfg(windows)]
+    {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut _);
+        let no_act = WS_EX_NOACTIVATE.0 as isize;
+        if enabled {
+            update_ex_style_bits(hwnd, no_act, 0);
+        } else {
+            update_ex_style_bits(hwnd, 0, no_act);
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd_raw, enabled);
+    }
+}
+
+#[cfg(windows)]
+fn update_ex_style_bits(hwnd: HWND, set_bits: isize, clear_bits: isize) {
+    // SAFETY: `hwnd` belongs to our process and `GWL_EXSTYLE` reads/updates window style bits.
+    let current = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let desired = (current | set_bits) & !clear_bits;
+    if desired != current {
+        unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired) };
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+        };
     }
 }
 
