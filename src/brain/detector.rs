@@ -66,10 +66,55 @@ pub fn is_question(text: &str) -> bool {
         "any thoughts on ",
         "what about ",
         "how about ",
+        // Imperative coding, SQL, and system-design prompts (often spoken without '?').
+        "write a ",
+        "write an ",
+        "write the ",
+        "write code ",
+        "write sql ",
+        "implement ",
+        "design a ",
+        "design an ",
+        "design the ",
+        "create a function",
+        "create an algorithm",
+        "build a ",
+        "given a ",
+        "given an ",
+        "given two ",
+        "given the ",
+        "you are given ",
+        "you have a ",
+        "you have an ",
+        "take a ",
+        "take an ",
+        "find the ",
+        "return the ",
+        "compute the ",
+        "calculate the ",
+        "describe ",
+        "compare ",
+        "show me ",
+        "debug ",
     ];
 
     if PREFIXES.iter().any(|p| lower.starts_with(p)) {
         return true;
+    }
+
+    // Check individual sentences/clauses after conversational lead-ins like "Sure, here it is again."
+    for raw_clause in lower.split(['.', '!', '?', ';']) {
+        let mut clause = raw_clause.trim();
+        for lead in ["so ", "well ", "alright ", "all right ", "okay ", "ok ", "now ", "and "] {
+            if let Some(rest) = clause.strip_prefix(lead) {
+                clause = rest.trim_start();
+            }
+        }
+        if clause.split_whitespace().count() >= 4
+            && PREFIXES.iter().any(|p| clause.starts_with(p))
+        {
+            return true;
+        }
     }
 
     const SUBSTRINGS: &[&str] = &[
@@ -84,6 +129,25 @@ pub fn is_question(text: &str) -> bool {
         " do you have ",
         " are you able ",
         " walk me through ",
+        " write a function",
+        " write an algorithm",
+        " write a method",
+        " write a program",
+        " write a script",
+        " write a query",
+        " write code to",
+        " write code that",
+        " implement a ",
+        " implement an ",
+        " implement the ",
+        " design a ",
+        " design an ",
+        " given an array",
+        " given a string",
+        " given a list",
+        " given a tree",
+        " given a graph",
+        " you are given ",
     ];
 
     SUBSTRINGS.iter().any(|s| lower.contains(s))
@@ -151,6 +215,12 @@ mod tests {
         assert!(is_question("Explain how WASAPI loopback works"));
         assert!(is_question("Yeah, so what do you think about latency"));
         assert!(is_question("How about the database migration timeline"));
+        assert!(is_question(
+            "Sure, here it is again. Take an array of numbers and write a function that returns the second largest unique number. If there's no second largest, just return null. Like for 10, 5, 8, 8, 3, you should get back 8."
+        ));
+        assert!(is_question("Implement an LRU cache with O(1) get and put."));
+        assert!(is_question("Design a distributed rate limiter for our API gateway."));
+        assert!(is_question("Given a binary tree, find the lowest common ancestor."));
     }
 
     #[test]
