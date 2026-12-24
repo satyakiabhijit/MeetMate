@@ -1,7 +1,9 @@
-use std::path::PathBuf;
+use std::io::{BufWriter, Read, Write};
+use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
 use reqwest::Client;
 use serde::Deserialize;
 
@@ -20,6 +22,7 @@ pub struct ReleaseAsset {
 pub struct ReleaseInfo {
     pub tag_name: String,
     pub html_url: String,
+    pub notes: String,
     pub asset: ReleaseAsset,
 }
 
@@ -37,7 +40,11 @@ pub enum UpdateStatus {
     UpToDate(String),
     Available(ReleaseInfo),
     NoReleasesYet,
-    Downloading(String),
+    Downloading {
+        tag: String,
+        downloaded: u64,
+        total: u64,
+    },
     Installing(String),
     Error(String),
 }
@@ -46,6 +53,8 @@ pub enum UpdateStatus {
 struct GithubReleaseJson {
     tag_name: String,
     html_url: String,
+    #[serde(default)]
+    body: Option<String>,
     #[serde(default)]
     draft: bool,
     #[serde(default)]
@@ -79,25 +88,101 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     }
 }
 
-/// Prefer the Windows Setup `.exe` installer, falling back to a standalone `.exe`.
-pub fn select_release_asset(assets: &[ReleaseAsset]) -> Option<ReleaseAsset> {
-    assets
-        .iter()
-        .find(|a| {
-            let l = a.name.to_ascii_lowercase();
-            l.ends_with(".exe") && l.contains("setup")
-        })
-        .or_else(|| {
-            assets
-                .iter()
-                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-        })
-        .cloned()
+/// Strip common markdown punctuation (`#`, `**`, backticks) into compact readable release notes.
+pub fn clean_release_notes(raw: &str) -> String {
+    let mut lines = Vec::new();
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cleaned = trimmed
+            .trim_start_matches('#')
+            .trim()
+            .replace("**", "")
+            .replace('`', "");
+        if cleaned.to_ascii_lowercase().starts_with("full changelog:") {
+            continue;
+        }
+        if !cleaned.is_empty() {
+            lines.push(cleaned);
+        }
+        if lines.len() >= 4 {
+            break;
+        }
+    }
+    lines.join("\n")
 }
 
-pub fn parse_latest_release_json(raw_json: &str, current_version: &str) -> Result<UpdateCheckOutcome, String> {
+/// True when the running executable lives in a user-writable folder alongside its ONNX model,
+/// enabling an instantaneous in-place binary hot-swap without running Inno Setup.
+fn can_hot_swap_binary() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    if !dir
+        .join("models")
+        .join("wespeaker_en_voxceleb_CAM++.onnx")
+        .is_file()
+    {
+        return false;
+    }
+    let probe = dir.join(".meetmate_update_probe");
+    if std::fs::File::create(&probe).is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+/// Select the fastest safe release asset: raw `MeetMate.exe` for instant hot-swap when
+/// `prefer_binary` is true, or the Inno Setup installer otherwise.
+pub fn select_release_asset(assets: &[ReleaseAsset], prefer_binary: bool) -> Option<ReleaseAsset> {
+    let find_binary = || {
+        assets
+            .iter()
+            .find(|a| {
+                let l = a.name.to_ascii_lowercase();
+                l == "meetmate.exe" || (l.ends_with(".exe") && !l.contains("setup"))
+            })
+            .cloned()
+    };
+    let find_setup = || {
+        assets
+            .iter()
+            .find(|a| {
+                let l = a.name.to_ascii_lowercase();
+                l.ends_with(".exe") && l.contains("setup")
+            })
+            .cloned()
+    };
+
+    if prefer_binary {
+        find_binary().or_else(find_setup)
+    } else {
+        find_setup().or_else(find_binary)
+    }
+}
+
+pub fn parse_latest_release_json(
+    raw_json: &str,
+    current_version: &str,
+) -> Result<UpdateCheckOutcome, String> {
+    parse_latest_release_json_with_mode(raw_json, current_version, can_hot_swap_binary())
+}
+
+pub fn parse_latest_release_json_with_mode(
+    raw_json: &str,
+    current_version: &str,
+    prefer_binary: bool,
+) -> Result<UpdateCheckOutcome, String> {
     let rel: GithubReleaseJson =
         serde_json::from_str(raw_json).map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+
     if rel.draft || rel.prerelease {
         return Ok(UpdateCheckOutcome::NoReleasesYet);
     }
@@ -118,9 +203,9 @@ pub fn parse_latest_release_json(raw_json: &str, current_version: &str) -> Resul
         })
         .collect();
 
-    let asset = select_release_asset(&assets).ok_or_else(|| {
+    let asset = select_release_asset(&assets, prefer_binary).ok_or_else(|| {
         format!(
-            "Release {} found, but no Windows .exe setup asset was attached yet.",
+            "Release {} found, but no Windows .exe asset was attached yet.",
             rel.tag_name
         )
     })?;
@@ -128,6 +213,7 @@ pub fn parse_latest_release_json(raw_json: &str, current_version: &str) -> Resul
     Ok(UpdateCheckOutcome::UpdateAvailable(ReleaseInfo {
         tag_name: rel.tag_name,
         html_url: rel.html_url,
+        notes: clean_release_notes(rel.body.as_deref().unwrap_or("")),
         asset,
     }))
 }
@@ -135,7 +221,7 @@ pub fn parse_latest_release_json(raw_json: &str, current_version: &str) -> Resul
 fn build_client() -> Client {
     Client::builder()
         .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(120))
+        .timeout(Duration::from_secs(180))
         .user_agent(format!("MeetMate-Updater/{CURRENT_VERSION}"))
         .build()
         .unwrap_or_else(|_| Client::new())
@@ -167,8 +253,11 @@ pub async fn check_for_update() -> Result<UpdateCheckOutcome, String> {
     parse_latest_release_json(&text, CURRENT_VERSION)
 }
 
-/// Download the latest installer or binary and launch a detached helper that applies it after exit.
-pub async fn download_and_stage_update(release: &ReleaseInfo) -> Result<(), String> {
+/// Stream-download the latest binary (for instant hot-swap) or Setup installer and apply it.
+pub async fn download_and_stage_update<F>(release: &ReleaseInfo, on_progress: F) -> Result<(), String>
+where
+    F: Fn(u64, u64) + Send + Sync,
+{
     let client = build_client();
     let resp = client
         .get(&release.asset.download_url)
@@ -180,101 +269,175 @@ pub async fn download_and_stage_update(release: &ReleaseInfo) -> Result<(), Stri
         return Err(format!("Download failed: HTTP {}", resp.status()));
     }
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading installer bytes: {e}"))?;
-    if bytes.len() < 100_000 {
+    let total_bytes = resp.content_length().unwrap_or(release.asset.size);
+    let is_setup = release.asset.name.to_ascii_lowercase().contains("setup");
+
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("Failed locating current executable: {e}"))?;
+
+    let (dest_path, use_hot_swap) = if !is_setup && can_hot_swap_binary() {
+        let exe_dir = current_exe
+            .parent()
+            .ok_or_else(|| "Failed locating executable directory".to_string())?;
+        let exe_name = current_exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("MeetMate.exe");
+        (exe_dir.join(format!("{exe_name}.new")), true)
+    } else {
+        let update_dir = std::env::temp_dir().join("MeetMate-Update");
+        std::fs::create_dir_all(&update_dir)
+            .map_err(|e| format!("Failed creating temp update dir: {e}"))?;
+        let safe_name: String = release
+            .asset
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        (update_dir.join(&safe_name), false)
+    };
+
+    let file = std::fs::File::create(&dest_path)
+        .map_err(|e| format!("Failed creating update file: {e}"))?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+
+    let mut downloaded: u64 = 0;
+    let mut last_emit = Instant::now();
+    let mut stream = resp.bytes_stream();
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                drop(writer);
+                let _ = std::fs::remove_file(&dest_path);
+                return Err(format!("Download interrupted: {e}"));
+            }
+        };
+        if let Err(e) = writer.write_all(&chunk) {
+            drop(writer);
+            let _ = std::fs::remove_file(&dest_path);
+            return Err(format!("Failed writing update file: {e}"));
+        }
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if last_emit.elapsed() >= Duration::from_millis(65) {
+            last_emit = Instant::now();
+            on_progress(downloaded, total_bytes);
+        }
+    }
+
+    if let Err(e) = writer.flush() {
+        let _ = std::fs::remove_file(&dest_path);
+        return Err(format!("Failed flushing update file: {e}"));
+    }
+    drop(writer);
+    on_progress(downloaded, total_bytes.max(downloaded));
+
+    if downloaded < 100_000 || (total_bytes > 0 && downloaded != total_bytes) {
+        let _ = std::fs::remove_file(&dest_path);
         return Err(format!(
-            "Downloaded file looks incomplete ({} bytes).",
-            bytes.len()
+            "Downloaded file incomplete ({downloaded} of {total_bytes} bytes)."
         ));
     }
 
-    let update_dir = std::env::temp_dir().join("MeetMate-Update");
-    std::fs::create_dir_all(&update_dir)
-        .map_err(|e| format!("Failed creating temp update dir: {e}"))?;
+    if let Err(err) = verify_pe_header(&dest_path) {
+        let _ = std::fs::remove_file(&dest_path);
+        return Err(err);
+    }
 
-    let safe_name: String = release
-        .asset
-        .name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let asset_path = update_dir.join(&safe_name);
-    std::fs::write(&asset_path, &bytes)
-        .map_err(|e| format!("Failed writing installer file: {e}"))?;
-
-    launch_staged_update(&asset_path)
+    if use_hot_swap {
+        hot_swap_and_relaunch(&current_exe, &dest_path)
+    } else {
+        launch_setup_installer(&current_exe, &dest_path)
+    }
 }
 
-fn launch_staged_update(asset_path: &PathBuf) -> Result<(), String> {
-    let current_exe = std::env::current_exe()
-        .map_err(|e| format!("Failed locating current executable: {e}"))?;
-    let is_setup_installer = asset_path
+fn verify_pe_header(path: &Path) -> Result<(), String> {
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| format!("Failed opening downloaded file: {e}"))?;
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic)
+        .map_err(|e| format!("Failed reading downloaded header: {e}"))?;
+    if &magic != b"MZ" {
+        return Err("Downloaded file is not a valid Windows executable.".to_string());
+    }
+    Ok(())
+}
+
+/// Pure-Rust sub-50ms self-replacement on Windows:
+/// Windows NTFS permits renaming a running `.exe`, so we move `MeetMate.exe -> MeetMate.exe.old`,
+/// atomically rename `MeetMate.exe.new -> MeetMate.exe`, and spawn the updated binary immediately.
+fn hot_swap_and_relaunch(current_exe: &Path, new_exe: &Path) -> Result<(), String> {
+    let dir = current_exe
+        .parent()
+        .ok_or_else(|| "Missing executable parent directory".to_string())?;
+    let name = current_exe
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.to_ascii_lowercase().contains("setup"));
+        .unwrap_or("MeetMate.exe");
+    let old_exe = dir.join(format!("{name}.old"));
 
-    let script_path = asset_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("apply_update.cmd");
+    let _ = std::fs::remove_file(&old_exe);
+    std::fs::rename(current_exe, &old_exe).map_err(|e| {
+        let _ = std::fs::remove_file(new_exe);
+        format!("Failed staging running executable for update: {e}")
+    })?;
 
-    let script = if is_setup_installer {
-        format!(
-            "@echo off\r\n\
-             timeout /t 2 /nobreak >nul\r\n\
-             \"{}\" /SILENT /CLOSEAPPLICATIONS /NORESTART\r\n\
-             if exist \"%LOCALAPPDATA%\\Programs\\MeetMate\\MeetMate.exe\" (\r\n\
-               start \"\" \"%LOCALAPPDATA%\\Programs\\MeetMate\\MeetMate.exe\"\r\n\
-             ) else if exist \"%LOCALAPPDATA%\\Programs\\MeetMate\\meeting-copilot.exe\" (\r\n\
-               start \"\" \"%LOCALAPPDATA%\\Programs\\MeetMate\\meeting-copilot.exe\"\r\n\
-             ) else (\r\n\
-               start \"\" \"{}\"\r\n\
-             )\r\n",
-            asset_path.display(),
-            current_exe.display()
-        )
-    } else {
-        format!(
-            "@echo off\r\n\
-             timeout /t 2 /nobreak >nul\r\n\
-             copy /y \"{}\" \"{}\"\r\n\
-             start \"\" \"{}\"\r\n",
-            asset_path.display(),
-            current_exe.display(),
-            current_exe.display()
-        )
-    };
+    if let Err(err) = std::fs::rename(new_exe, current_exe) {
+        // Roll back if moving the new executable into place fails.
+        let _ = std::fs::rename(&old_exe, current_exe);
+        let _ = std::fs::remove_file(new_exe);
+        return Err(format!("Failed activating updated executable: {err}"));
+    }
 
-    std::fs::write(&script_path, script)
-        .map_err(|e| format!("Failed creating updater script: {e}"))?;
+    if let Err(err) = Command::new(current_exe)
+        .args(["--after-update-pid", &std::process::id().to_string()])
+        .spawn()
+    {
+        let _ = std::fs::rename(current_exe, new_exe);
+        let _ = std::fs::rename(&old_exe, current_exe);
+        return Err(format!("Failed launching updated MeetMate: {err}"));
+    }
 
+    Ok(())
+}
+
+/// Fallback installer flow using PowerShell `Wait-Process` (avoids broken `timeout /t` under `CREATE_NO_WINDOW`).
+fn launch_setup_installer(current_exe: &Path, setup_path: &Path) -> Result<(), String> {
+    let pid = std::process::id();
+    let setup_escaped = setup_path.to_string_lossy().replace('\'', "''");
+    let exe_escaped = current_exe.to_string_lossy().replace('\'', "''");
+    let ps_script = format!(
+        "$p = Get-Process -Id {pid} -ErrorAction SilentlyContinue; \
+         if ($p) {{ $p | Wait-Process -Timeout 12 -ErrorAction SilentlyContinue }}; \
+         Start-Process -FilePath '{setup_escaped}' -ArgumentList '/SILENT','/CLOSEAPPLICATIONS','/NORESTART' -Wait; \
+         $target = \"$env:LOCALAPPDATA\\Programs\\MeetMate\\MeetMate.exe\"; \
+         if (Test-Path $target) {{ Start-Process -FilePath $target }} else {{ Start-Process -FilePath '{exe_escaped}' }}"
+    );
+
+    let mut cmd = Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        &ps_script,
+    ]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        Command::new("cmd")
-            .args(["/C", &script_path.to_string_lossy()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("Failed launching updater: {e}"))?;
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    #[cfg(not(windows))]
-    {
-        Command::new("cmd")
-            .args(["/C", &script_path.to_string_lossy()])
-            .spawn()
-            .map_err(|e| format!("Failed launching updater: {e}"))?;
-    }
-
+    cmd.spawn()
+        .map_err(|e| format!("Failed launching installer: {e}"))?;
     Ok(())
 }
 
@@ -292,31 +455,40 @@ mod tests {
     }
 
     #[test]
-    fn selects_setup_installer_over_raw_exe() {
-        let json = r#"{
+    fn prefers_binary_for_hot_swap_and_setup_for_full_install() {
+        let json = r###"{
             "tag_name": "v0.2.0",
             "html_url": "https://github.com/satyakiabhijit/MeetMate/releases/tag/v0.2.0",
+            "body": "## What's Changed\n- **Fast updates** via `MeetMate.exe`",
             "draft": false,
             "prerelease": false,
             "assets": [
                 {
-                    "name": "meeting-copilot.exe",
-                    "browser_download_url": "https://example.com/meeting-copilot.exe",
-                    "size": 12000000
+                    "name": "MeetMate.exe",
+                    "browser_download_url": "https://example.com/MeetMate.exe",
+                    "size": 14000000
                 },
                 {
-                    "name": "MeetMate-Setup-v0.2.0.exe",
-                    "browser_download_url": "https://example.com/MeetMate-Setup-v0.2.0.exe",
+                    "name": "MeetMate-Setup-0.2.0.exe",
+                    "browser_download_url": "https://example.com/MeetMate-Setup-0.2.0.exe",
                     "size": 41000000
                 }
             ]
-        }"#;
+        }"###;
 
-        let out = parse_latest_release_json(json, "0.1.0").expect("parse release");
-        match out {
+        let hot = parse_latest_release_json_with_mode(json, "0.1.0", true).expect("hot swap");
+        match hot {
             UpdateCheckOutcome::UpdateAvailable(info) => {
-                assert_eq!(info.tag_name, "v0.2.0");
-                assert_eq!(info.asset.name, "MeetMate-Setup-v0.2.0.exe");
+                assert_eq!(info.asset.name, "MeetMate.exe");
+                assert!(info.notes.contains("Fast updates"));
+            }
+            other => panic!("Expected UpdateAvailable, got {other:?}"),
+        }
+
+        let setup = parse_latest_release_json_with_mode(json, "0.1.0", false).expect("setup");
+        match setup {
+            UpdateCheckOutcome::UpdateAvailable(info) => {
+                assert_eq!(info.asset.name, "MeetMate-Setup-0.2.0.exe");
             }
             other => panic!("Expected UpdateAvailable, got {other:?}"),
         }

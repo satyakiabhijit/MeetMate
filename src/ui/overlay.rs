@@ -1159,7 +1159,11 @@ impl OverlayApp {
                     _ => None,
                 };
                 if let Some(info) = known_release {
-                    self.update_status = UpdateStatus::Downloading(info.tag_name.clone());
+                    self.update_status = UpdateStatus::Downloading {
+                        tag: info.tag_name.clone(),
+                        downloaded: 0,
+                        total: info.asset.size,
+                    };
                     spawn_one_click_install(
                         &self.tokio_handle,
                         info,
@@ -2827,7 +2831,7 @@ impl OverlayApp {
                                                         let busy = matches!(
                                                             state.update_status,
                                                             UpdateStatus::Checking
-                                                                | UpdateStatus::Downloading(_)
+                                                                | UpdateStatus::Downloading { .. }
                                                                 | UpdateStatus::Installing(_)
                                                         );
                                                         let check_lbl = if matches!(
@@ -2856,18 +2860,34 @@ impl OverlayApp {
                                                                     info.tag_name
                                                                 ))
                                                             }
-                                                            UpdateStatus::Downloading(tag) => {
-                                                                Some(format!("Downloading {tag}..."))
+                                                            UpdateStatus::Downloading {
+                                                                tag,
+                                                                downloaded,
+                                                                total,
+                                                            } => {
+                                                                if *total > 0 {
+                                                                    let pct = ((*downloaded as f64
+                                                                        / *total as f64)
+                                                                        * 100.0)
+                                                                        .min(100.0);
+                                                                    Some(format!(
+                                                                        "Downloading {tag} ({pct:.0}%)"
+                                                                    ))
+                                                                } else {
+                                                                    Some(format!(
+                                                                        "Downloading {tag}..."
+                                                                    ))
+                                                                }
                                                             }
                                                             UpdateStatus::Installing(tag) => {
-                                                                Some(format!("Installing {tag}..."))
+                                                                Some(format!("Restarting {tag}..."))
                                                             }
                                                             _ => None,
                                                         };
                                                         if let Some(label) = update_btn_label
                                                             && accent_button(ui, &label, !busy)
                                                                 .on_hover_text(
-                                                                    "Download and silently install this update",
+                                                                    "Stream download & instant binary hot-swap",
                                                                 )
                                                                 .clicked()
                                                         {
@@ -2878,6 +2898,24 @@ impl OverlayApp {
                                                 );
                                             });
                                             ui.add_space(4.0);
+                                            if let UpdateStatus::Downloading {
+                                                downloaded,
+                                                total,
+                                                ..
+                                            } = &state.update_status
+                                            {
+                                                let frac = if *total > 0 {
+                                                    (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                                                } else {
+                                                    0.0
+                                                };
+                                                let bar = egui::ProgressBar::new(frac)
+                                                    .desired_width(ui.available_width())
+                                                    .desired_height(6.0)
+                                                    .fill(PRIMARY_ACCENT);
+                                                ui.add(bar);
+                                                ui.add_space(4.0);
+                                            }
                                             let (st_text, st_color) = match &state.update_status {
                                                 UpdateStatus::Idle => (
                                                     "Checks github.com/satyakiabhijit/MeetMate releases"
@@ -2896,24 +2934,51 @@ impl OverlayApp {
                                                     "No GitHub releases published yet.".to_string(),
                                                     TEXT_MUTED,
                                                 ),
-                                                UpdateStatus::Available(info) => (
-                                                    format!(
-                                                        "New version {} ready ({:.1} MB) — click Update Now.",
-                                                        info.tag_name,
-                                                        info.asset.size as f64 / (1024.0 * 1024.0)
-                                                    ),
-                                                    LISTENING_GREEN,
-                                                ),
-                                                UpdateStatus::Downloading(tag) => (
-                                                    format!("Downloading {tag} Setup installer..."),
-                                                    THEM_SPEAKER,
-                                                ),
+                                                UpdateStatus::Available(info) => {
+                                                    let mb = info.asset.size as f64 / (1024.0 * 1024.0);
+                                                    let summary = if info.notes.is_empty() {
+                                                        format!(
+                                                            "{} ready ({mb:.1} MB) — instant update.",
+                                                            info.tag_name
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{} ready ({mb:.1} MB):\n{}",
+                                                            info.tag_name, info.notes
+                                                        )
+                                                    };
+                                                    (summary, LISTENING_GREEN)
+                                                }
+                                                UpdateStatus::Downloading {
+                                                    tag,
+                                                    downloaded,
+                                                    total,
+                                                } => {
+                                                    let dl_mb = *downloaded as f64 / (1024.0 * 1024.0);
+                                                    if *total > 0 {
+                                                        let tot_mb =
+                                                            *total as f64 / (1024.0 * 1024.0);
+                                                        (
+                                                            format!(
+                                                                "Downloading {tag}: {dl_mb:.1} / {tot_mb:.1} MB"
+                                                            ),
+                                                            THEM_SPEAKER,
+                                                        )
+                                                    } else {
+                                                        (
+                                                            format!(
+                                                                "Downloading {tag}: {dl_mb:.1} MB..."
+                                                            ),
+                                                            THEM_SPEAKER,
+                                                        )
+                                                    }
+                                                }
                                                 UpdateStatus::Installing(tag) => (
-                                                    format!("Launching {tag} Setup & restarting..."),
+                                                    format!("Installed {tag} — restarting now..."),
                                                     LISTENING_GREEN,
                                                 ),
                                                 UpdateStatus::Error(err) => {
-                                                    (format!("Update check: {err}"), ERROR_RED)
+                                                    (format!("Update failed: {err}"), ERROR_RED)
                                                 }
                                             };
                                             ui.add(
@@ -2924,6 +2989,14 @@ impl OverlayApp {
                                                 )
                                                 .wrap(),
                                             );
+                                            if matches!(state.update_status, UpdateStatus::Error(_)) {
+                                                ui.hyperlink_to(
+                                                    RichText::new("Open GitHub Releases ↗")
+                                                        .size(11.0)
+                                                        .color(BUTTON_HOVER),
+                                                    "https://github.com/satyakiabhijit/MeetMate/releases/latest",
+                                                );
+                                            }
                                         });
                                     }
 
@@ -3523,9 +3596,27 @@ fn spawn_update_check(
             Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
                 if install_if_available {
                     let tag = info.tag_name.clone();
-                    let _ = tx.send(UpdateStatus::Downloading(tag.clone())).await;
+                    let _ = tx
+                        .send(UpdateStatus::Downloading {
+                            tag: tag.clone(),
+                            downloaded: 0,
+                            total: info.asset.size,
+                        })
+                        .await;
                     repaint();
-                    match updater::download_and_stage_update(&info).await {
+                    let tx_prog = tx.clone();
+                    let repaint_prog = Arc::clone(&repaint);
+                    let tag_prog = tag.clone();
+                    match updater::download_and_stage_update(&info, move |downloaded, total| {
+                        let _ = tx_prog.try_send(UpdateStatus::Downloading {
+                            tag: tag_prog.clone(),
+                            downloaded,
+                            total,
+                        });
+                        repaint_prog();
+                    })
+                    .await
+                    {
                         Ok(()) => {
                             let _ = tx.send(UpdateStatus::Installing(tag)).await;
                         }
@@ -3555,7 +3646,19 @@ fn spawn_one_click_install(
 ) {
     tokio_handle.spawn(async move {
         let tag = info.tag_name.clone();
-        match updater::download_and_stage_update(&info).await {
+        let tx_prog = tx.clone();
+        let repaint_prog = Arc::clone(&repaint);
+        let tag_prog = tag.clone();
+        match updater::download_and_stage_update(&info, move |downloaded, total| {
+            let _ = tx_prog.try_send(UpdateStatus::Downloading {
+                tag: tag_prog.clone(),
+                downloaded,
+                total,
+            });
+            repaint_prog();
+        })
+        .await
+        {
             Ok(()) => {
                 let _ = tx.send(UpdateStatus::Installing(tag)).await;
             }

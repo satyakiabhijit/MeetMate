@@ -14,7 +14,43 @@ use tracing_subscriber::EnvFilter;
 use crate::config::{AppConfig, HotkeyAction};
 use crate::ui::overlay::OverlayApp;
 
+fn wait_for_previous_process_if_updating() {
+    #[cfg(windows)]
+    {
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            if arg == "--after-update-pid"
+                && let Some(pid_str) = args.next()
+                && let Ok(pid) = pid_str.parse::<u32>()
+            {
+                use windows::Win32::Foundation::CloseHandle;
+                use windows::Win32::System::Threading::{
+                    OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+                };
+                // SAFETY: `pid` is the previous MeetMate process that spawned us; wait up to 5s for exit.
+                if let Ok(handle) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+                    let _ = unsafe { WaitForSingleObject(handle, 5_000) };
+                    let _ = unsafe { CloseHandle(handle) };
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn cleanup_stale_update_files() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && let Some(name) = exe.file_name().and_then(|n| n.to_str())
+    {
+        let _ = std::fs::remove_file(dir.join(format!("{name}.old")));
+        let _ = std::fs::remove_file(dir.join(format!("{name}.new")));
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    wait_for_previous_process_if_updating();
+    cleanup_stale_update_files();
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 

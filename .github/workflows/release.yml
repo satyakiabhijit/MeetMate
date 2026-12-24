@@ -120,7 +120,7 @@ jobs:
           }
           & $iscc "/DMyAppVersion=${{ steps.ver.outputs.version }}" "installer\MeetMate.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-FileHash "installer\Output\MeetMate-Setup-${{ steps.ver.outputs.version }}.exe" -Algorithm SHA256 | Out-File "installer\Output\SHA256SUMS.txt"
+          Get-FileHash "installer\Output\MeetMate-Setup-${{ steps.ver.outputs.version }}.exe", "target\release\MeetMate.exe" -Algorithm SHA256 | Out-File "installer\Output\SHA256SUMS.txt"
 
       - name: Upload installer build artifact
         uses: actions/upload-artifact@v4
