@@ -78,8 +78,10 @@ struct SettingsBridge {
     show_in_taskbar: bool,
     gemini_key_draft: String,
     show_gemini_key: bool,
+    show_gemini_key_guide: bool,
     groq_key_draft: String,
     show_groq_key: bool,
+    show_groq_key_guide: bool,
     language_draft: String,
     answer_provider: AnswerProvider,
     google_primary_model: String,
@@ -313,8 +315,10 @@ impl OverlayApp {
             show_in_taskbar: config.show_in_taskbar,
             gemini_key_draft: gemini_api_key.clone(),
             show_gemini_key: false,
+            show_gemini_key_guide: false,
             groq_key_draft: groq_api_key.clone(),
             show_groq_key: false,
+            show_groq_key_guide: false,
             language_draft: config.language_code.clone(),
             answer_provider: config.answer_provider,
             google_primary_model: config.google_primary_model.clone(),
@@ -2469,135 +2473,61 @@ impl OverlayApp {
                                     SettingsTab::AiContext => {
                                         // Card 1: AI & Models (Gemini STT + Google/Groq Free Answers)
                                         settings_card(ui, "AI & Context", |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("Gemini Key:")
-                                                .size(12.0)
-                                                .color(TEXT_MUTED),
-                                        );
-                                        let edit_w = (ui.available_width() - 96.0).max(70.0);
-                                        if ui
-                                            .add_sized(
-                                                [edit_w, 22.0],
-                                                egui::TextEdit::singleline(
-                                                    &mut state.gemini_key_draft,
-                                                )
-                                                .password(!state.show_gemini_key)
-                                                .hint_text("Gemini API key (STT)"),
-                                            )
-                                            .changed()
-                                        {
-                                            state.apply_ai_status = None;
-                                            state.apply_ai_saved_at = None;
-                                        }
-                                        if ui
-                                            .small_button(if state.show_gemini_key {
-                                                "Hide"
-                                            } else {
-                                                "Show"
-                                            })
-                                            .clicked()
-                                        {
-                                            state.show_gemini_key = !state.show_gemini_key;
-                                        }
-                                        let test_lbl = if state.gemini_testing { "..." } else { "Test" };
-                                        if ui
-                                            .add_enabled(
-                                                !state.gemini_testing,
-                                                egui::Button::new(test_lbl).small(),
-                                            )
-                                            .on_hover_text("Test Gemini Live STT WebSocket connection")
-                                            .clicked()
-                                        {
-                                            state.gemini_testing = true;
-                                            state.gemini_test_status = None;
-                                            state.test_gemini_requested = true;
-                                            need_root_repaint = true;
-                                        }
-                                    });
-                                    if state.gemini_testing {
-                                        ui.label(
-                                            RichText::new("Testing Gemini Live connection...")
-                                                .size(11.0)
-                                                .color(TEXT_MUTED),
-                                        );
-                                    } else if let Some(res) = &state.gemini_test_status {
-                                        let (msg, color) = match res {
-                                            Ok(ok) => (format!("Gemini: {ok}"), LISTENING_GREEN),
-                                            Err(err) => (format!("Gemini: {err}"), ERROR_RED),
-                                        };
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(msg).size(11.0).color(color),
-                                            )
-                                            .wrap(),
-                                        );
+                                    if render_api_key_row(
+                                        ui,
+                                        "Gemini Key:",
+                                        "Gemini API key (STT)",
+                                        "Test Gemini Live STT WebSocket connection",
+                                        "How to get a free Gemini API key",
+                                        "Google AI Studio — Free Gemini Key",
+                                        "Open Google AI Studio ↗",
+                                        "https://aistudio.google.com/apikey",
+                                        &[
+                                            "1. Open Google AI Studio and sign in with Google.",
+                                            "2. Click 'Create API key' (free tier needs no billing).",
+                                            "3. Copy the key (AIza...), paste above, click Test then Save & Apply.",
+                                        ],
+                                        &mut state.gemini_key_draft,
+                                        &mut state.show_gemini_key,
+                                        &mut state.show_gemini_key_guide,
+                                        &mut state.apply_ai_status,
+                                        &mut state.apply_ai_saved_at,
+                                        &mut state.gemini_testing,
+                                        &mut state.gemini_test_status,
+                                        &mut state.test_gemini_requested,
+                                        "Testing Gemini Live connection...",
+                                        "Gemini",
+                                    ) {
+                                        need_root_repaint = true;
                                     }
                                     ui.add_space(4.0);
 
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("Groq Key:")
-                                                .size(12.0)
-                                                .color(TEXT_MUTED),
-                                        );
-                                        let edit_w = (ui.available_width() - 96.0).max(70.0);
-                                        if ui
-                                            .add_sized(
-                                                [edit_w, 22.0],
-                                                egui::TextEdit::singleline(
-                                                    &mut state.groq_key_draft,
-                                                )
-                                                .password(!state.show_groq_key)
-                                                .hint_text("Groq free key (console.groq.com)"),
-                                            )
-                                            .changed()
-                                        {
-                                            state.apply_ai_status = None;
-                                            state.apply_ai_saved_at = None;
-                                        }
-                                        if ui
-                                            .small_button(if state.show_groq_key {
-                                                "Hide"
-                                            } else {
-                                                "Show"
-                                            })
-                                            .clicked()
-                                        {
-                                            state.show_groq_key = !state.show_groq_key;
-                                        }
-                                        let test_lbl = if state.groq_testing { "..." } else { "Test" };
-                                        if ui
-                                            .add_enabled(
-                                                !state.groq_testing,
-                                                egui::Button::new(test_lbl).small(),
-                                            )
-                                            .on_hover_text("Test Groq key with selected Groq model")
-                                            .clicked()
-                                        {
-                                            state.groq_testing = true;
-                                            state.groq_test_status = None;
-                                            state.test_groq_requested = true;
-                                            need_root_repaint = true;
-                                        }
-                                    });
-                                    if state.groq_testing {
-                                        ui.label(
-                                            RichText::new("Testing Groq connection...")
-                                                .size(11.0)
-                                                .color(TEXT_MUTED),
-                                        );
-                                    } else if let Some(res) = &state.groq_test_status {
-                                        let (msg, color) = match res {
-                                            Ok(ok) => (format!("Groq: {ok}"), LISTENING_GREEN),
-                                            Err(err) => (format!("Groq: {err}"), ERROR_RED),
-                                        };
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(msg).size(11.0).color(color),
-                                            )
-                                            .wrap(),
-                                        );
+                                    if render_api_key_row(
+                                        ui,
+                                        "Groq Key:",
+                                        "Groq free key (console.groq.com)",
+                                        "Test Groq key with selected Groq model",
+                                        "How to get a free Groq API key",
+                                        "Groq Console — Free API Key",
+                                        "Open Groq Console ↗",
+                                        "https://console.groq.com/keys",
+                                        &[
+                                            "1. Open Groq Console and sign in (free tier included).",
+                                            "2. Click 'Create API Key', enter a name, and submit.",
+                                            "3. Copy the key (gsk_...), paste above, click Test then Save & Apply.",
+                                        ],
+                                        &mut state.groq_key_draft,
+                                        &mut state.show_groq_key,
+                                        &mut state.show_groq_key_guide,
+                                        &mut state.apply_ai_status,
+                                        &mut state.apply_ai_saved_at,
+                                        &mut state.groq_testing,
+                                        &mut state.groq_test_status,
+                                        &mut state.test_groq_requested,
+                                        "Testing Groq connection...",
+                                        "Groq",
+                                    ) {
+                                        need_root_repaint = true;
                                     }
                                     ui.add_space(6.0);
 
@@ -3401,6 +3331,113 @@ impl OverlayApp {
             },
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_api_key_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    hint: &str,
+    test_tooltip: &str,
+    info_tooltip: &str,
+    guide_title: &str,
+    guide_link_label: &str,
+    guide_url: &str,
+    guide_steps: &[&str],
+    draft: &mut String,
+    show_key: &mut bool,
+    show_guide: &mut bool,
+    apply_status: &mut Option<Result<String, String>>,
+    apply_saved_at: &mut Option<Instant>,
+    testing: &mut bool,
+    test_status: &mut Option<Result<String, String>>,
+    test_requested: &mut bool,
+    testing_label: &str,
+    provider_prefix: &str,
+) -> bool {
+    let mut need_root_repaint = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0).color(TEXT_MUTED));
+        let edit_w = (ui.available_width() - 122.0).max(58.0);
+        if ui
+            .add_sized(
+                [edit_w, 22.0],
+                egui::TextEdit::singleline(draft)
+                    .password(!*show_key)
+                    .hint_text(hint),
+            )
+            .changed()
+        {
+            *apply_status = None;
+            *apply_saved_at = None;
+        }
+        if ui.small_button(if *show_key { "Hide" } else { "Show" }).clicked() {
+            *show_key = !*show_key;
+        }
+        let test_lbl = if *testing { "..." } else { "Test" };
+        if ui
+            .add_enabled(!*testing, egui::Button::new(test_lbl).small())
+            .on_hover_text(test_tooltip)
+            .clicked()
+        {
+            *testing = true;
+            *test_status = None;
+            *test_requested = true;
+            need_root_repaint = true;
+        }
+        let info_fill = if *show_guide {
+            PRIMARY_ACCENT
+        } else {
+            with_alpha(ANSWER_CARD_BG, 220)
+        };
+        let info_txt = if *show_guide { Color32::WHITE } else { TEXT_PRIMARY };
+        let info_btn = egui::Button::new(RichText::new("i").strong().size(11.0).color(info_txt))
+            .fill(info_fill)
+            .stroke(Stroke::new(1.0, CARD_BORDER))
+            .corner_radius(CornerRadius::same(PILL_RADIUS))
+            .min_size(egui::vec2(20.0, 20.0));
+        if ui.add(info_btn).on_hover_text(info_tooltip).clicked() {
+            *show_guide = !*show_guide;
+        }
+    });
+
+    if *show_guide {
+        ui.add_space(4.0);
+        Frame::new()
+            .fill(with_alpha(ANSWER_CARD_BG, 220))
+            .corner_radius(CornerRadius::same(8))
+            .stroke(Stroke::new(1.0, with_alpha(PRIMARY_ACCENT, 140)))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(guide_title).strong().size(11.5).color(TEXT_PRIMARY));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.hyperlink_to(
+                            RichText::new(guide_link_label).size(11.0).color(BUTTON_HOVER),
+                            guide_url,
+                        );
+                    });
+                });
+                ui.add_space(3.0);
+                for step in guide_steps {
+                    ui.add(
+                        egui::Label::new(RichText::new(*step).size(11.0).color(TEXT_MUTED)).wrap(),
+                    );
+                }
+            });
+    }
+
+    if *testing {
+        ui.label(RichText::new(testing_label).size(11.0).color(TEXT_MUTED));
+    } else if let Some(res) = test_status {
+        let (msg, color) = match res {
+            Ok(ok) => (format!("{provider_prefix}: {ok}"), LISTENING_GREEN),
+            Err(err) => (format!("{provider_prefix}: {err}"), ERROR_RED),
+        };
+        ui.add(egui::Label::new(RichText::new(msg).size(11.0).color(color)).wrap());
+    }
+    need_root_repaint
 }
 
 fn render_model_combo(
