@@ -34,6 +34,7 @@ pub const CARD_RADIUS: u8 = 18;
 pub const BUTTON_RADIUS: u8 = 12;
 pub const PILL_RADIUS: u8 = 255;
 pub const OUTER_PADDING: i8 = 10;
+#[allow(dead_code)]
 pub const CARD_PADDING: i8 = 14;
 pub const ANSWER_CARD_PADDING: i8 = 16;
 pub const TRANSCRIPT_CARD_PADDING: i8 = 14;

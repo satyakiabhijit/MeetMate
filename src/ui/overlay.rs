@@ -1691,16 +1691,15 @@ impl OverlayApp {
             };
 
             let pause_key = self.hotkey_label(HotkeyAction::TogglePause);
-            if clickable_status_pill(
+            let status_resp = clickable_status_pill(
                 ui,
                 pill_label,
                 dot_col,
                 pill_fill,
                 pill_txt,
                 &format!("Click to pause/resume ({pause_key})"),
-            )
-            .clicked()
-            {
+            );
+            if status_resp.clicked() {
                 self.set_paused(!self.paused);
             }
 
@@ -1711,13 +1710,12 @@ impl OverlayApp {
             );
 
             let ans_key = self.hotkey_label(HotkeyAction::AnswerNow);
-            if answer_gradient_button(
+            let ans_resp = answer_gradient_button(
                 ui,
                 "Answer",
                 &format!("Generate suggested answer for latest 'Them' speech ({ans_key})"),
-            )
-            .clicked()
-            {
+            );
+            if ans_resp.clicked() {
                 self.trigger_answer_now();
             }
 
@@ -1728,91 +1726,110 @@ impl OverlayApp {
             } else {
                 None
             };
-            if toolbar_pill_button(
+            let ss_resp = toolbar_pill_button(
                 ui,
                 HeaderIcon::Screenshot,
                 ss_lbl,
                 self.screen_capturing,
                 "Capture background display, detect visible question or coding task, and show answer",
-            )
-            .clicked()
-            {
+            );
+            if ss_resp.clicked() {
                 self.trigger_screenshot_answer();
             }
+            let left_end = ss_resp.rect.right();
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let mut right_start = ui.max_rect().right();
+            let right_start = ui
+                .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let mut right_start = ui.max_rect().right();
 
-                let close_resp = icon_button(
-                    ui,
-                    HeaderIcon::Close,
-                    "Close / End MeetMate session",
-                );
-                right_start = right_start.min(close_resp.rect.left());
-                if close_resp.clicked() {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
+                    let close_resp = icon_button(
+                        ui,
+                        HeaderIcon::Close,
+                        "Close / End MeetMate session",
+                    );
+                    right_start = right_start.min(close_resp.rect.left());
+                    if close_resp.clicked() {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
 
-                let hide_key = self.hotkey_label(HotkeyAction::ToggleVisibility);
-                let min_resp = icon_button(
-                    ui,
-                    HeaderIcon::Minimize,
-                    &format!("Minimize / Hide overlay ({hide_key})"),
-                );
-                right_start = right_start.min(min_resp.rect.left());
-                if min_resp.clicked() {
-                    self.visible = false;
-                    self.show_settings = false;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                }
+                    let hide_key = self.hotkey_label(HotkeyAction::ToggleVisibility);
+                    let min_resp = icon_button(
+                        ui,
+                        HeaderIcon::Minimize,
+                        &format!("Minimize / Hide overlay ({hide_key})"),
+                    );
+                    right_start = right_start.min(min_resp.rect.left());
+                    if min_resp.clicked() {
+                        self.visible = false;
+                        self.show_settings = false;
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                    }
 
-                let more_resp = icon_button_active(
-                    ui,
-                    HeaderIcon::More,
-                    self.show_more_menu,
-                    "More (Settings, Pause, Export, Debug Capture)",
-                );
-                right_start = right_start.min(more_resp.rect.left());
-                more_anchor_rect = Some(more_resp.rect);
-                if more_resp.clicked() {
-                    self.show_more_menu = !self.show_more_menu;
-                }
+                    let more_resp = icon_button_active(
+                        ui,
+                        HeaderIcon::More,
+                        self.show_more_menu,
+                        "More (Pause, Export, Debug Capture)",
+                    );
+                    right_start = right_start.min(more_resp.rect.left());
+                    more_anchor_rect = Some(more_resp.rect);
+                    if more_resp.clicked() {
+                        self.show_more_menu = !self.show_more_menu;
+                    }
 
-                let (exp_icon, exp_tip) = if self.qa_expanded {
-                    (HeaderIcon::Collapse, "Restore Q&A & transcript split")
-                } else {
-                    (HeaderIcon::Expand, "Expand Q&A workspace")
-                };
-                let exp_resp = icon_button_active(ui, exp_icon, self.qa_expanded, exp_tip);
-                right_start = right_start.min(exp_resp.rect.left());
-                if exp_resp.clicked() {
-                    self.qa_expanded = !self.qa_expanded;
-                    self.transcript_collapsed = self.qa_expanded;
-                }
+                    let settings_resp = icon_button_active(
+                        ui,
+                        HeaderIcon::Gear,
+                        self.show_settings,
+                        "Settings (Ctrl+,)",
+                    );
+                    right_start = right_start.min(settings_resp.rect.left());
+                    if settings_resp.clicked() {
+                        self.show_settings = !self.show_settings;
+                        self.needs_affinity_recheck = true;
+                    }
 
-                let move_resp =
-                    icon_button(ui, HeaderIcon::Move, "Drag to move MeetMate overlay")
-                        .interact(Sense::click_and_drag());
-                right_start = right_start.min(move_resp.rect.left());
-                if move_resp.hovered() {
-                    ctx.set_cursor_icon(CursorIcon::Grab);
-                }
-                if move_resp.drag_started_by(egui::PointerButton::Primary) {
-                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                }
+                    let (exp_icon, exp_tip) = if self.qa_expanded {
+                        (HeaderIcon::Collapse, "Restore Q&A & transcript split")
+                    } else {
+                        (HeaderIcon::Expand, "Expand Q&A workspace")
+                    };
+                    let exp_resp = icon_button_active(ui, exp_icon, self.qa_expanded, exp_tip);
+                    right_start = right_start.min(exp_resp.rect.left());
+                    if exp_resp.clicked() {
+                        self.qa_expanded = !self.qa_expanded;
+                        self.transcript_collapsed = self.qa_expanded;
+                    }
 
-                right_start
-            })
-            .inner
+                    let move_resp =
+                        icon_button(ui, HeaderIcon::Move, "Drag to move MeetMate overlay")
+                            .interact(Sense::click_and_drag());
+                    right_start = right_start.min(move_resp.rect.left());
+                    if move_resp.hovered() {
+                        ctx.set_cursor_icon(CursorIcon::Grab);
+                    }
+                    if move_resp.drag_started_by(egui::PointerButton::Primary) {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+
+                    right_start
+                })
+                .inner;
+
+            let nav_hovered = status_resp.hovered()
+                || ans_resp.hovered()
+                || ss_resp.hovered();
+            (left_end, right_start, nav_hovered)
         });
 
-        let right_edge = header_resp.inner;
-        let drag_left = (inner_rect.left() + 180.0).min(right_edge);
-        if !on_resize_edge && right_edge > drag_left + 12.0 {
+        let (left_end, right_edge, nav_hovered) = header_resp.inner;
+        let drag_left = left_end + 8.0;
+        let drag_right = right_edge - 8.0;
+        if !on_resize_edge && !nav_hovered && drag_right > drag_left + 16.0 {
             let drag_rect = Rect::from_min_max(
                 Pos2::new(drag_left, rect.top()),
-                Pos2::new(right_edge - 4.0, rect.bottom()),
+                Pos2::new(drag_right, rect.bottom()),
             );
             let drag_sense = ui.interact(
                 drag_rect,
