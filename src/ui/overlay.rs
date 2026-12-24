@@ -215,7 +215,7 @@ impl OverlayApp {
             HotkeyListener::start(config.hotkeys.clone(), hotkey_tx, cc.egui_ctx.clone());
         let hotkey_statuses = hotkey_listener.statuses.clone();
 
-        let paused_flag = Arc::new(AtomicBool::new(false));
+        let paused_flag = Arc::new(AtomicBool::new(true));
         let repaint_ctx = cc.egui_ctx.clone();
         let repaint_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             repaint_ctx.request_repaint();
@@ -329,7 +329,7 @@ impl OverlayApp {
             close_requested: false,
             start_wav_requested: false,
             add_sample_requested: false,
-            paused: false,
+            paused: true,
             them_status: them_status.clone(),
             me_status: me_status.clone(),
             them_stt_state: initial_stt_state.clone(),
@@ -363,7 +363,7 @@ impl OverlayApp {
             groq_api_key,
             root_hwnd,
             visible: true,
-            paused: false,
+            paused: true,
             paused_flag,
             show_settings: false,
             exclude_from_capture: true,
