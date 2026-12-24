@@ -25,19 +25,58 @@ pub struct AnswerConfig {
 }
 
 impl AnswerConfig {
-    fn active_key(&self) -> &str {
-        match self.provider {
+    fn key_for(&self, provider: AnswerProvider) -> &str {
+        match provider {
             AnswerProvider::Google => &self.gemini_api_key,
             AnswerProvider::Groq => &self.groq_api_key,
         }
     }
 
-    fn active_models(&self) -> (&str, &str) {
-        match self.provider {
+    fn models_for(&self, provider: AnswerProvider) -> (&str, &str) {
+        match provider {
             AnswerProvider::Google => (&self.google_primary_model, &self.google_backup_model),
             AnswerProvider::Groq => (&self.groq_primary_model, &self.groq_backup_model),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProviderModelAttempt {
+    provider: AnswerProvider,
+    api_key: String,
+    model: String,
+}
+
+fn build_provider_attempt_chain(
+    config: &AnswerConfig,
+    google_models: &[ModelInfo],
+    groq_models: &[ModelInfo],
+) -> Vec<ProviderModelAttempt> {
+    let fallback = match config.provider {
+        AnswerProvider::Google => AnswerProvider::Groq,
+        AnswerProvider::Groq => AnswerProvider::Google,
+    };
+
+    let mut attempts = Vec::new();
+    for prov in [config.provider, fallback] {
+        let key = config.key_for(prov).trim();
+        if key.is_empty() {
+            continue;
+        }
+        let cached = match prov {
+            AnswerProvider::Google => google_models,
+            AnswerProvider::Groq => groq_models,
+        };
+        let (primary, backup) = config.models_for(prov);
+        for model in build_candidate_models(primary, backup, cached) {
+            attempts.push(ProviderModelAttempt {
+                provider: prov,
+                api_key: key.to_string(),
+                model,
+            });
+        }
+    }
+    attempts
 }
 
 #[derive(Debug, Clone)]
@@ -465,37 +504,30 @@ async fn run_answer_coordinator(
                     .await;
                 repaint_cb();
 
-                if config.active_key().trim().is_empty() {
-                    let msg = match config.provider {
-                        AnswerProvider::Google => {
-                            "Add your Gemini API key in Settings to generate answers."
+                let g_cached = google_models.lock().map(|g| g.clone()).unwrap_or_default();
+                let q_cached = groq_models.lock().map(|g| g.clone()).unwrap_or_default();
+                let attempts = build_provider_attempt_chain(&config, &g_cached, &q_cached);
+
+                if attempts.is_empty() {
+                    let msg = if config.gemini_api_key.trim().is_empty()
+                        && config.groq_api_key.trim().is_empty()
+                    {
+                        match config.provider {
+                            AnswerProvider::Google => {
+                                "Add your Gemini or Groq API key in Settings to generate answers."
+                            }
+                            AnswerProvider::Groq => {
+                                "Add your Groq or Gemini API key in Settings to generate answers."
+                            }
                         }
-                        AnswerProvider::Groq => {
-                            "Add your Groq API key in Settings to generate answers."
-                        }
+                        .to_string()
+                    } else {
+                        format!("No {} models configured.", config.provider.label())
                     };
                     let _ = event_tx
                         .send(AnswerEvent::AuthError {
                             request_id: req_id,
-                            error: msg.to_string(),
-                        })
-                        .await;
-                    repaint_cb();
-                    continue;
-                }
-
-                let cache = match config.provider {
-                    AnswerProvider::Google => &google_models,
-                    AnswerProvider::Groq => &groq_models,
-                };
-                let cached_models = cache.lock().map(|g| g.clone()).unwrap_or_default();
-                let (primary, backup) = config.active_models();
-                let candidates = build_candidate_models(primary, backup, &cached_models);
-                if candidates.is_empty() {
-                    let _ = event_tx
-                        .send(AnswerEvent::Failed {
-                            request_id: req_id,
-                            error: format!("No {} models configured.", config.provider.label()),
+                            error: msg,
                         })
                         .await;
                     repaint_cb();
@@ -505,23 +537,12 @@ async fn run_answer_coordinator(
                 let messages =
                     build_prompt_messages(&question, &transcript_2min, &config.context_notes);
                 let task_client = client.clone();
-                let provider = config.provider;
-                let api_key = config.active_key().to_string();
                 let tx = event_tx.clone();
                 let repaint = Arc::clone(&repaint_cb);
 
                 let handle = tokio::spawn(async move {
-                    run_failover_answer_request(
-                        task_client,
-                        provider,
-                        api_key,
-                        req_id,
-                        candidates,
-                        messages,
-                        tx,
-                        repaint,
-                    )
-                    .await;
+                    run_failover_answer_request(task_client, req_id, attempts, messages, tx, repaint)
+                        .await;
                 });
                 active_task = Some((req_id, handle));
             }
@@ -571,15 +592,15 @@ fn spawn_models_fetch(
 
 async fn run_failover_answer_request(
     client: Client,
-    provider: AnswerProvider,
-    api_key: String,
     request_id: u64,
-    candidates: Vec<String>,
+    attempts: Vec<ProviderModelAttempt>,
     messages: Vec<ChatMessage>,
     event_tx: mpsc::Sender<AnswerEvent>,
     repaint_cb: Arc<dyn Fn() + Send + Sync>,
 ) {
-    for (idx, model) in candidates.iter().enumerate() {
+    let mut idx = 0usize;
+    while idx < attempts.len() {
+        let attempt = &attempts[idx];
         let (tok_tx, mut tok_rx) = mpsc::channel::<StreamToken>(64);
         let fwd_tx = event_tx.clone();
         let fwd_repaint = Arc::clone(&repaint_cb);
@@ -600,9 +621,9 @@ async fn run_failover_answer_request(
 
         let res = llm::stream_answer(
             &client,
-            provider,
-            &api_key,
-            model,
+            attempt.provider,
+            &attempt.api_key,
+            &attempt.model,
             &messages,
             &tok_tx,
             request_id,
@@ -615,15 +636,15 @@ async fn run_failover_answer_request(
             Ok(first_word_ms) => {
                 tracing::info!(
                     request_id,
-                    provider = provider.label(),
-                    model = %model,
+                    provider = attempt.provider.label(),
+                    model = %attempt.model,
                     first_word_ms,
                     "Answer completed"
                 );
                 let _ = event_tx
                     .send(AnswerEvent::Completed {
                         request_id,
-                        model: model.clone(),
+                        model: attempt.model.clone(),
                         first_word_ms,
                     })
                     .await;
@@ -631,6 +652,37 @@ async fn run_failover_answer_request(
                 return;
             }
             Err(StreamFailure::AuthError(err)) => {
+                // Skip remaining models for the rejected provider, but still fail over to backup provider if configured.
+                let next_other_idx = attempts
+                    .iter()
+                    .enumerate()
+                    .skip(idx + 1)
+                    .find(|(_, a)| a.provider != attempt.provider)
+                    .map(|(i, _)| i);
+                if let Some(next_i) = next_other_idx {
+                    let next_attempt = &attempts[next_i];
+                    tracing::warn!(
+                        request_id,
+                        provider = attempt.provider.label(),
+                        next_provider = next_attempt.provider.label(),
+                        "Provider auth error; failing over with context"
+                    );
+                    let _ = event_tx
+                        .send(AnswerEvent::ModelFailover {
+                            request_id,
+                            failed_model: attempt.model.clone(),
+                            reason: format!("{} auth error", attempt.provider.label()),
+                            next_model: format!(
+                                "{} ({})",
+                                next_attempt.provider.label(),
+                                next_attempt.model
+                            ),
+                        })
+                        .await;
+                    repaint_cb();
+                    idx = next_i;
+                    continue;
+                }
                 let _ = event_tx
                     .send(AnswerEvent::AuthError {
                         request_id,
@@ -642,17 +694,29 @@ async fn run_failover_answer_request(
             }
             Err(fail) => {
                 let reason = fail.display();
-                tracing::warn!(request_id, model = %model, reason = %reason, "Free model attempt failed");
-                if let Some(next_model) = candidates.get(idx + 1) {
+                tracing::warn!(
+                    request_id,
+                    provider = attempt.provider.label(),
+                    model = %attempt.model,
+                    reason = %reason,
+                    "Free model attempt failed"
+                );
+                if let Some(next_attempt) = attempts.get(idx + 1) {
+                    let next_label = if next_attempt.provider != attempt.provider {
+                        format!("{} ({})", next_attempt.provider.label(), next_attempt.model)
+                    } else {
+                        next_attempt.model.clone()
+                    };
                     let _ = event_tx
                         .send(AnswerEvent::ModelFailover {
                             request_id,
-                            failed_model: model.clone(),
+                            failed_model: attempt.model.clone(),
                             reason,
-                            next_model: next_model.clone(),
+                            next_model: next_label,
                         })
                         .await;
                     repaint_cb();
+                    idx += 1;
                 } else {
                     let _ = event_tx
                         .send(AnswerEvent::Failed {
@@ -754,5 +818,35 @@ mod tests {
         assert!(parsed.code_blocks[0].code.contains("    seen = {}"));
         assert!(parsed.code_blocks[0].code.contains("        if target - x in seen:"));
         assert_eq!(parsed.bullets.len(), 2);
+    }
+
+    #[test]
+    fn auto_switches_between_google_and_groq_when_both_keys_are_set() {
+        let cfg = AnswerConfig {
+            provider: AnswerProvider::Google,
+            gemini_api_key: "g-key".to_string(),
+            groq_api_key: "q-key".to_string(),
+            google_primary_model: "gemini-3.5-flash-lite".to_string(),
+            google_backup_model: "gemini-3.5-flash".to_string(),
+            groq_primary_model: "llama-3.1-8b-instant".to_string(),
+            groq_backup_model: "llama-3.3-70b-versatile".to_string(),
+            context_notes: "My Rust context".to_string(),
+        };
+        let g_models = default_models(AnswerProvider::Google);
+        let q_models = default_models(AnswerProvider::Groq);
+
+        let chain = build_provider_attempt_chain(&cfg, &g_models, &q_models);
+        let first_groq = chain
+            .iter()
+            .position(|a| a.provider == AnswerProvider::Groq)
+            .expect("Groq fallback included");
+        assert_eq!(chain[0].provider, AnswerProvider::Google);
+        assert!(first_groq >= 2);
+        assert_eq!(chain[first_groq].model, "llama-3.1-8b-instant");
+
+        let mut no_groq = cfg.clone();
+        no_groq.groq_api_key.clear();
+        let google_only = build_provider_attempt_chain(&no_groq, &g_models, &q_models);
+        assert!(google_only.iter().all(|a| a.provider == AnswerProvider::Google));
     }
 }

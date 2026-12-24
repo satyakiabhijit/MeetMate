@@ -2170,21 +2170,12 @@ impl OverlayApp {
                     ui.set_width(ui.available_width());
                     match &current_answer {
                         None => {
-                            let active_key_empty = match self.config.answer_provider {
-                                AnswerProvider::Google => self.gemini_api_key.trim().is_empty(),
-                                AnswerProvider::Groq => self.groq_api_key.trim().is_empty(),
-                            };
+                            let active_key_empty = self.gemini_api_key.trim().is_empty()
+                                && self.groq_api_key.trim().is_empty();
                             let hint = if self.paused {
                                 "Paused — click Paused or press Alt+Shift+P to start listening."
                             } else if active_key_empty {
-                                match self.config.answer_provider {
-                                    AnswerProvider::Google => {
-                                        "Add your Gemini API key in Settings for live answers."
-                                    }
-                                    AnswerProvider::Groq => {
-                                        "Add your Groq API key in Settings for live answers."
-                                    }
-                                }
+                                "Add your Gemini or Groq API key in Settings for live answers."
                             } else {
                                 "Listening for questions..."
                             };
