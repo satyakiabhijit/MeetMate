@@ -115,3 +115,20 @@ jobs:
             installer/Output/MeetMate-Setup-*.exe
             installer/Output/SHA256SUMS.txt
             target/release/MeetMate.exe
+
+      - name: Keep only current and previous GitHub releases
+        if: github.ref_type == 'tag' || inputs.release_tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $releases = gh release list --repo "${{ github.repository }}" --limit 50 --json tagName,createdAt | ConvertFrom-Json
+          $sorted = $releases | Sort-Object { [datetime]$_.createdAt } -Descending
+          if ($sorted.Count -gt 2) {
+            foreach ($old in $sorted[2..($sorted.Count - 1)]) {
+              Write-Output "Deleting older release: $($old.tagName)"
+              gh release delete $old.tagName --repo "${{ github.repository }}" --cleanup-tag --yes
+            }
+          } else {
+            Write-Output "Release count ($($sorted.Count)) <= 2; nothing to prune."
+          }

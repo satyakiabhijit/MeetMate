@@ -2746,10 +2746,18 @@ impl OverlayApp {
                                                                 | UpdateStatus::Downloading(_)
                                                                 | UpdateStatus::Installing(_)
                                                         );
+                                                        let check_lbl = if matches!(
+                                                            state.update_status,
+                                                            UpdateStatus::Checking
+                                                        ) {
+                                                            "Checking..."
+                                                        } else {
+                                                            "Check"
+                                                        };
                                                         if ui
                                                             .add_enabled(
                                                                 !busy,
-                                                                egui::Button::new("Check").small(),
+                                                                egui::Button::new(check_lbl).small(),
                                                             )
                                                             .clicked()
                                                         {
@@ -2757,29 +2765,27 @@ impl OverlayApp {
                                                             need_root_repaint = true;
                                                         }
 
-                                                        let update_label = match &state.update_status {
+                                                        let update_btn_label = match &state.update_status {
                                                             UpdateStatus::Available(info) => {
-                                                                format!(
-                                                                    "Update Now ({})",
+                                                                Some(format!(
+                                                                    "One-Click Update ({})",
                                                                     info.tag_name
-                                                                )
+                                                                ))
                                                             }
                                                             UpdateStatus::Downloading(tag) => {
-                                                                format!("Downloading {tag}...")
+                                                                Some(format!("Downloading {tag}..."))
                                                             }
                                                             UpdateStatus::Installing(tag) => {
-                                                                format!("Installing {tag}...")
+                                                                Some(format!("Installing {tag}..."))
                                                             }
-                                                            UpdateStatus::Checking => {
-                                                                "Checking...".to_string()
-                                                            }
-                                                            _ => "One-Click Update".to_string(),
+                                                            _ => None,
                                                         };
-                                                        if accent_button(ui, &update_label, !busy)
-                                                            .on_hover_text(
-                                                                "Check GitHub Releases and auto-install the latest Setup",
-                                                            )
-                                                            .clicked()
+                                                        if let Some(label) = update_btn_label
+                                                            && accent_button(ui, &label, !busy)
+                                                                .on_hover_text(
+                                                                    "Download and silently install this update",
+                                                                )
+                                                                .clicked()
                                                         {
                                                             state.one_click_update_requested = true;
                                                             need_root_repaint = true;
