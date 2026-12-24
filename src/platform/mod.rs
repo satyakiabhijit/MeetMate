@@ -2,6 +2,7 @@ pub mod capture_guard;
 pub mod credentials;
 pub mod file_dialog;
 pub mod hotkeys;
+pub mod screen_capture;
 pub mod updater;
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};

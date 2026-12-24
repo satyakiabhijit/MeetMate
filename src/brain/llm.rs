@@ -504,7 +504,7 @@ fn classify_http_failure(provider: AnswerProvider, code: u16, body: &str) -> Str
 }
 
 /// Stream chat completion from Google Gemini (`streamGenerateContent?alt=sse`) or Groq (`chat/completions`),
-/// enforcing the 3-second first-word timeout.
+/// enforcing the 3-second first-word timeout for text queries.
 pub async fn stream_answer(
     client: &Client,
     provider: AnswerProvider,
@@ -514,12 +514,42 @@ pub async fn stream_answer(
     token_tx: &mpsc::Sender<StreamToken>,
     request_id: u64,
 ) -> Result<u64, StreamFailure> {
+    stream_answer_with_image(
+        client,
+        provider,
+        api_key,
+        model_id,
+        messages,
+        None,
+        token_tx,
+        request_id,
+    )
+    .await
+}
+
+/// Stream multimodal (text + optional JPEG display capture) completion from Gemini or Groq.
+pub async fn stream_answer_with_image(
+    client: &Client,
+    provider: AnswerProvider,
+    api_key: &str,
+    model_id: &str,
+    messages: &[ChatMessage],
+    image_jpeg_b64: Option<&str>,
+    token_tx: &mpsc::Sender<StreamToken>,
+    request_id: u64,
+) -> Result<u64, StreamFailure> {
     let trimmed_key = api_key.trim();
     if trimmed_key.is_empty() {
         return Err(StreamFailure::AuthError("Missing API key".to_string()));
     }
 
     let started_at = Instant::now();
+    let max_tokens = if image_jpeg_b64.is_some() { 1200 } else { 700 };
+    let first_word_timeout = if image_jpeg_b64.is_some() {
+        Duration::from_secs(7)
+    } else {
+        FIRST_WORD_TIMEOUT
+    };
 
     let req_fut = match provider {
         AnswerProvider::Google => {
@@ -539,14 +569,24 @@ pub async fn stream_answer(
             let clean_model = model_id.trim().strip_prefix("models/").unwrap_or(model_id.trim());
             let url = format!("{GEMINI_GENERATE_BASE}/{clean_model}:streamGenerateContent?alt=sse");
 
+            let mut parts = vec![serde_json::json!({ "text": user_text })];
+            if let Some(b64) = image_jpeg_b64 {
+                parts.push(serde_json::json!({
+                    "inline_data": {
+                        "mime_type": "image/jpeg",
+                        "data": b64
+                    }
+                }));
+            }
+
             let mut body = serde_json::json!({
                 "contents": [{
                     "role": "user",
-                    "parts": [{ "text": user_text }]
+                    "parts": parts
                 }],
                 "generationConfig": {
                     "temperature": 0.3,
-                    "maxOutputTokens": 700
+                    "maxOutputTokens": max_tokens
                 }
             });
             if !system_text.is_empty() {
@@ -562,12 +602,46 @@ pub async fn stream_answer(
                 .send()
         }
         AnswerProvider::Groq => {
+            let groq_messages: Vec<serde_json::Value> = if let Some(b64) = image_jpeg_b64 {
+                let last_user_idx = messages.iter().rposition(|m| m.role == "user");
+                messages
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| {
+                        if Some(i) == last_user_idx {
+                            serde_json::json!({
+                                "role": m.role,
+                                "content": [
+                                    { "type": "text", "text": m.content },
+                                    {
+                                        "type": "image_url",
+                                        "image_url": {
+                                            "url": format!("data:image/jpeg;base64,{b64}")
+                                        }
+                                    }
+                                ]
+                            })
+                        } else {
+                            serde_json::json!({
+                                "role": m.role,
+                                "content": m.content
+                            })
+                        }
+                    })
+                    .collect()
+            } else {
+                messages
+                    .iter()
+                    .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
+                    .collect()
+            };
+
             let body = serde_json::json!({
                 "model": model_id.trim(),
                 "stream": true,
                 "temperature": 0.3,
-                "max_tokens": 700,
-                "messages": messages,
+                "max_tokens": max_tokens,
+                "messages": groq_messages,
             });
 
             client
@@ -578,7 +652,7 @@ pub async fn stream_answer(
         }
     };
 
-    let resp = tokio::time::timeout(FIRST_WORD_TIMEOUT, req_fut)
+    let resp = tokio::time::timeout(first_word_timeout, req_fut)
         .await
         .map_err(|_| StreamFailure::FirstWordTimeout)?
         .map_err(|e| StreamFailure::Failed(format!("Network error: {e}")))?;
@@ -596,7 +670,7 @@ pub async fn stream_answer(
 
     loop {
         let next_item = if first_word_ms.is_none() {
-            let remaining = FIRST_WORD_TIMEOUT.saturating_sub(started_at.elapsed());
+            let remaining = first_word_timeout.saturating_sub(started_at.elapsed());
             if remaining.is_zero() {
                 return Err(StreamFailure::FirstWordTimeout);
             }

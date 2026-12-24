@@ -105,48 +105,76 @@ pub fn configure_glass_visuals(ctx: &egui::Context) {
 
 #[derive(Clone, Copy)]
 pub enum HeaderIcon {
+    Return,
     Trash,
-    Settings,
     Screenshot,
     Chat,
     Move,
     Expand,
     Collapse,
     More,
+    Minimize,
+    Close,
     ChevronUp,
     ChevronDown,
 }
 
-/// Paint an outline vector icon centered at `c`.
+/// Paint a crisp Apple SF-Symbols-inspired outline vector icon centered at `c`.
 pub fn draw_vector_icon(p: &egui::Painter, c: Pos2, icon: HeaderIcon, color: Color32) {
-    let stroke = Stroke::new(1.5, color);
+    let stroke = Stroke::new(1.55, color);
     match icon {
-        HeaderIcon::Trash => {
+        HeaderIcon::Return => {
+            // Apple SF Symbols `return` (↵): vertical stem down, horizontal left, chevron head.
             p.line_segment(
-                [Pos2::new(c.x - 5.5, c.y - 3.5), Pos2::new(c.x + 5.5, c.y - 3.5)],
+                [Pos2::new(c.x + 4.5, c.y - 4.0), Pos2::new(c.x + 4.5, c.y + 1.5)],
                 stroke,
             );
             p.line_segment(
-                [Pos2::new(c.x - 2.0, c.y - 5.5), Pos2::new(c.x + 2.0, c.y - 5.5)],
+                [Pos2::new(c.x + 4.5, c.y + 1.5), Pos2::new(c.x - 4.8, c.y + 1.5)],
                 stroke,
             );
-            let body = Rect::from_center_size(Pos2::new(c.x, c.y + 1.5), Vec2::new(8.5, 8.0));
-            p.rect_stroke(body, CornerRadius::same(1), stroke, egui::StrokeKind::Middle);
+            p.line_segment(
+                [Pos2::new(c.x - 1.6, c.y - 1.7), Pos2::new(c.x - 5.0, c.y + 1.5)],
+                stroke,
+            );
+            p.line_segment(
+                [Pos2::new(c.x - 1.6, c.y + 4.7), Pos2::new(c.x - 5.0, c.y + 1.5)],
+                stroke,
+            );
         }
-        HeaderIcon::Settings => {
-            p.circle_stroke(c, 3.2, stroke);
-            for i in 0..6 {
-                let angle = (i as f32) * std::f32::consts::TAU / 6.0;
-                let dir = Vec2::new(angle.cos(), angle.sin());
-                p.line_segment([c + dir * 4.4, c + dir * 6.4], stroke);
-            }
+        HeaderIcon::Trash => {
+            // Apple SF Symbols `trash`
+            p.line_segment(
+                [Pos2::new(c.x - 5.2, c.y - 3.5), Pos2::new(c.x + 5.2, c.y - 3.5)],
+                stroke,
+            );
+            p.line_segment(
+                [Pos2::new(c.x - 2.0, c.y - 5.4), Pos2::new(c.x + 2.0, c.y - 5.4)],
+                stroke,
+            );
+            let body = Rect::from_center_size(Pos2::new(c.x, c.y + 1.4), Vec2::new(7.8, 7.6));
+            p.rect_stroke(body, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
         }
         HeaderIcon::Screenshot => {
-            let frame = Rect::from_center_size(c, Vec2::new(12.0, 9.0));
-            p.rect_stroke(frame, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+            // Apple SF Symbols `camera.viewfinder`: 4 corner viewfinder brackets + center circle.
+            let r = 5.5_f32;
+            let b = 2.6_f32;
+            // Top-left
+            p.line_segment([Pos2::new(c.x - r, c.y - r + b), Pos2::new(c.x - r, c.y - r)], stroke);
+            p.line_segment([Pos2::new(c.x - r, c.y - r), Pos2::new(c.x - r + b, c.y - r)], stroke);
+            // Top-right
+            p.line_segment([Pos2::new(c.x + r - b, c.y - r), Pos2::new(c.x + r, c.y - r)], stroke);
+            p.line_segment([Pos2::new(c.x + r, c.y - r), Pos2::new(c.x + r, c.y - r + b)], stroke);
+            // Bottom-left
+            p.line_segment([Pos2::new(c.x - r, c.y + r - b), Pos2::new(c.x - r, c.y + r)], stroke);
+            p.line_segment([Pos2::new(c.x - r, c.y + r), Pos2::new(c.x - r + b, c.y + r)], stroke);
+            // Bottom-right
+            p.line_segment([Pos2::new(c.x + r - b, c.y + r), Pos2::new(c.x + r, c.y + r)], stroke);
+            p.line_segment([Pos2::new(c.x + r, c.y + r), Pos2::new(c.x + r, c.y + r - b)], stroke);
             p.circle_stroke(c, 2.2, stroke);
         }
         HeaderIcon::Chat => {
+            // Apple SF Symbols `bubble.left`
             let bubble = Rect::from_center_size(Pos2::new(c.x, c.y - 0.5), Vec2::new(11.5, 8.5));
             p.rect_stroke(bubble, CornerRadius::same(3), stroke, egui::StrokeKind::Middle);
             p.line_segment(
@@ -158,26 +186,16 @@ pub fn draw_vector_icon(p: &egui::Painter, c: Pos2, icon: HeaderIcon, color: Col
             );
         }
         HeaderIcon::Move => {
-            p.line_segment([Pos2::new(c.x - 5.5, c.y), Pos2::new(c.x + 5.5, c.y)], stroke);
-            p.line_segment([Pos2::new(c.x, c.y - 5.5), Pos2::new(c.x, c.y + 5.5)], stroke);
-            p.line_segment(
-                [Pos2::new(c.x - 2.2, c.y - 3.5), Pos2::new(c.x, c.y - 5.7)],
-                stroke,
-            );
-            p.line_segment(
-                [Pos2::new(c.x + 2.2, c.y - 3.5), Pos2::new(c.x, c.y - 5.7)],
-                stroke,
-            );
-            p.line_segment(
-                [Pos2::new(c.x - 2.2, c.y + 3.5), Pos2::new(c.x, c.y + 5.7)],
-                stroke,
-            );
-            p.line_segment(
-                [Pos2::new(c.x + 2.2, c.y + 3.5), Pos2::new(c.x, c.y + 5.7)],
-                stroke,
-            );
+            // Apple SF Symbols `arrow.up.and.down.and.arrow.left.and.right`
+            p.line_segment([Pos2::new(c.x - 5.4, c.y), Pos2::new(c.x + 5.4, c.y)], stroke);
+            p.line_segment([Pos2::new(c.x, c.y - 5.4), Pos2::new(c.x, c.y + 5.4)], stroke);
+            p.line_segment([Pos2::new(c.x - 2.0, c.y - 3.4), Pos2::new(c.x, c.y - 5.5)], stroke);
+            p.line_segment([Pos2::new(c.x + 2.0, c.y - 3.4), Pos2::new(c.x, c.y - 5.5)], stroke);
+            p.line_segment([Pos2::new(c.x - 2.0, c.y + 3.4), Pos2::new(c.x, c.y + 5.5)], stroke);
+            p.line_segment([Pos2::new(c.x + 2.0, c.y + 3.4), Pos2::new(c.x, c.y + 5.5)], stroke);
         }
         HeaderIcon::Expand => {
+            // Apple SF Symbols `arrow.up.left.and.arrow.down.right`
             p.line_segment([Pos2::new(c.x - 4.5, c.y + 4.5), Pos2::new(c.x + 4.5, c.y - 4.5)], stroke);
             p.line_segment([Pos2::new(c.x + 1.0, c.y - 4.5), Pos2::new(c.x + 4.5, c.y - 4.5)], stroke);
             p.line_segment([Pos2::new(c.x + 4.5, c.y - 1.0), Pos2::new(c.x + 4.5, c.y - 4.5)], stroke);
@@ -185,6 +203,7 @@ pub fn draw_vector_icon(p: &egui::Painter, c: Pos2, icon: HeaderIcon, color: Col
             p.line_segment([Pos2::new(c.x - 1.0, c.y + 4.5), Pos2::new(c.x - 4.5, c.y + 4.5)], stroke);
         }
         HeaderIcon::Collapse => {
+            // Apple SF Symbols `arrow.down.right.and.arrow.up.left`
             p.line_segment([Pos2::new(c.x - 5.0, c.y - 5.0), Pos2::new(c.x - 1.2, c.y - 1.2)], stroke);
             p.line_segment([Pos2::new(c.x + 5.0, c.y + 5.0), Pos2::new(c.x + 1.2, c.y + 1.2)], stroke);
             p.line_segment([Pos2::new(c.x - 3.8, c.y - 1.2), Pos2::new(c.x - 1.2, c.y - 1.2)], stroke);
@@ -193,9 +212,28 @@ pub fn draw_vector_icon(p: &egui::Painter, c: Pos2, icon: HeaderIcon, color: Col
             p.line_segment([Pos2::new(c.x + 1.2, c.y + 3.8), Pos2::new(c.x + 1.2, c.y + 1.2)], stroke);
         }
         HeaderIcon::More => {
-            for dy in [-4.0_f32, 0.0, 4.0] {
-                p.circle_filled(Pos2::new(c.x, c.y + dy), 1.35, color);
+            // Apple SF Symbols `ellipsis`: horizontal 3 clean dots
+            for dx in [-4.2_f32, 0.0, 4.2] {
+                p.circle_filled(Pos2::new(c.x + dx, c.y), 1.35, color);
             }
+        }
+        HeaderIcon::Minimize => {
+            // Apple SF Symbols `minus`
+            p.line_segment(
+                [Pos2::new(c.x - 4.8, c.y), Pos2::new(c.x + 4.8, c.y)],
+                Stroke::new(1.75, color),
+            );
+        }
+        HeaderIcon::Close => {
+            // Apple SF Symbols `xmark`
+            p.line_segment(
+                [Pos2::new(c.x - 4.0, c.y - 4.0), Pos2::new(c.x + 4.0, c.y + 4.0)],
+                Stroke::new(1.7, color),
+            );
+            p.line_segment(
+                [Pos2::new(c.x + 4.0, c.y - 4.0), Pos2::new(c.x - 4.0, c.y + 4.0)],
+                Stroke::new(1.7, color),
+            );
         }
         HeaderIcon::ChevronUp => {
             p.line_segment(
@@ -236,15 +274,26 @@ pub fn icon_button_active(
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hovered = resp.hovered();
     let down = resp.is_pointer_button_down_on();
+    let is_close = matches!(icon, HeaderIcon::Close);
 
-    let fill = if hovered {
+    let fill = if is_close {
+        if down {
+            Color32::from_rgb(0xC9, 0x20, 0x39)
+        } else if hovered {
+            Color32::from_rgb(0xFF, 0x45, 0x5E)
+        } else {
+            with_alpha(ERROR_RED, 225)
+        }
+    } else if hovered {
         with_alpha(PRIMARY_ACCENT, if down { 200 } else { 115 })
     } else if active {
         with_alpha(PRIMARY_ACCENT, 85)
     } else {
         with_alpha(ANSWER_CARD_BG, 180)
     };
-    let border = if hovered || active {
+    let border = if is_close {
+        with_alpha(ERROR_RED, 255)
+    } else if hovered || active {
         BUTTON_HOVER
     } else {
         with_alpha(CARD_BORDER, 180)
@@ -259,7 +308,7 @@ pub fn icon_button_active(
         egui::StrokeKind::Inside,
     );
 
-    let color = if hovered || active {
+    let color = if is_close || hovered || active {
         Color32::WHITE
     } else {
         TEXT_SECONDARY
@@ -430,77 +479,55 @@ pub fn accent_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Res
     ui.add_enabled(enabled, btn)
 }
 
-/// Gradient violet Answer CTA button matching the reference toolbar.
+/// Primary Answer CTA button with crisp rounded corners and Apple Return (`↵`) icon.
 pub fn answer_gradient_button(ui: &mut egui::Ui, label: &str, tooltip: &str) -> egui::Response {
     let font_id = egui::FontId::proportional(12.5);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font_id, Color32::WHITE);
-    let width = (galley.size().x + 36.0).max(86.0);
+    let width = (galley.size().x + 38.0).max(88.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
     let hovered = resp.hovered();
     let down = resp.is_pointer_button_down_on();
 
-    let left_col = if down {
-        Color32::from_rgb(0x63, 0x41, 0xD8)
+    let base_col = if down {
+        Color32::from_rgb(0x5E, 0x3D, 0xD6)
     } else if hovered {
         BUTTON_HOVER
     } else {
         PRIMARY_ACCENT
     };
-    let right_col = if hovered {
-        PRIMARY_ACCENT
-    } else {
-        Color32::from_rgb(0x5E, 0x3D, 0xD6)
-    };
 
-    let mut mesh = egui::Mesh::default();
-    let r = rect;
-    let i0 = mesh.vertices.len() as u32;
-    mesh.colored_vertex(r.left_top(), left_col);
-    mesh.colored_vertex(r.right_top(), right_col);
-    mesh.colored_vertex(r.right_bottom(), right_col);
-    mesh.colored_vertex(r.left_bottom(), left_col);
-    mesh.add_triangle(i0, i0 + 1, i0 + 2);
-    mesh.add_triangle(i0, i0 + 2, i0 + 3);
-
-    // Clip gradient mesh to rounded rect via background + rounded border.
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(BUTTON_RADIUS), left_col);
+        .rect_filled(rect, CornerRadius::same(BUTTON_RADIUS), base_col);
     if !down {
-        let inner = rect.shrink(1.0);
-        ui.painter()
-            .rect_filled(inner, CornerRadius::same(BUTTON_RADIUS.saturating_sub(1)), Color32::TRANSPARENT);
-        let mut inner_mesh = egui::Mesh::default();
-        let j0 = inner_mesh.vertices.len() as u32;
-        inner_mesh.colored_vertex(inner.left_top(), left_col);
-        inner_mesh.colored_vertex(inner.right_top(), right_col);
-        inner_mesh.colored_vertex(inner.right_bottom(), right_col);
-        inner_mesh.colored_vertex(inner.left_bottom(), left_col);
-        inner_mesh.add_triangle(j0, j0 + 1, j0 + 2);
-        inner_mesh.add_triangle(j0, j0 + 2, j0 + 3);
-        ui.painter().add(egui::Shape::mesh(inner_mesh));
+        let top_gloss = Rect::from_min_max(
+            Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
+            Pos2::new(rect.right() - 1.0, rect.center().y),
+        );
+        ui.painter().rect_filled(
+            top_gloss,
+            CornerRadius {
+                nw: BUTTON_RADIUS.saturating_sub(1),
+                ne: BUTTON_RADIUS.saturating_sub(1),
+                sw: 2,
+                se: 2,
+            },
+            with_alpha(Color32::WHITE, if hovered { 26 } else { 18 }),
+        );
     }
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(BUTTON_RADIUS),
-        Stroke::new(1.0, with_alpha(BUTTON_HOVER, 190)),
+        Stroke::new(1.0, with_alpha(BUTTON_HOVER, 210)),
         egui::StrokeKind::Inside,
     );
 
-    // Paper-plane / send icon on the left
-    let ic = Pos2::new(rect.left() + 14.0, rect.center().y);
-    let plane = vec![
-        Pos2::new(ic.x - 5.0, ic.y - 3.5),
-        Pos2::new(ic.x + 5.5, ic.y),
-        Pos2::new(ic.x - 5.0, ic.y + 3.5),
-        Pos2::new(ic.x - 2.2, ic.y),
-    ];
-    ui.painter()
-        .add(egui::Shape::convex_polygon(plane, Color32::WHITE, Stroke::NONE));
+    let ic = Pos2::new(rect.left() + 15.0, rect.center().y);
+    draw_vector_icon(ui.painter(), ic, HeaderIcon::Return, Color32::WHITE);
 
     let text_pos = Pos2::new(
-        rect.left() + 24.0,
+        rect.left() + 26.0,
         rect.center().y - galley.size().y * 0.5,
     );
     ui.painter().galley(text_pos, galley, Color32::WHITE);
@@ -573,29 +600,5 @@ pub fn toolbar_pill_button(
         let pos = Pos2::new(rect.left() + 23.0, rect.center().y - galley.size().y * 0.5);
         ui.painter().galley(pos, galley, fg);
     }
-    resp.on_hover_text(tooltip)
-}
-
-/// Red danger button ("End") matching `#EF334D`.
-pub fn end_danger_button(ui: &mut egui::Ui, label: &str, tooltip: &str) -> egui::Response {
-    let g = ui.painter().layout_no_wrap(
-        label.to_string(),
-        egui::FontId::proportional(12.0),
-        Color32::WHITE,
-    );
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new((g.size().x + 22.0).max(46.0), 32.0), Sense::click());
-    let hovered = resp.hovered();
-    let down = resp.is_pointer_button_down_on();
-    let fill = if down {
-        Color32::from_rgb(0xC9, 0x20, 0x39)
-    } else if hovered {
-        Color32::from_rgb(0xFF, 0x45, 0x5E)
-    } else {
-        ERROR_RED
-    };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(BUTTON_RADIUS), fill);
-    let pos = rect.center() - g.size() * 0.5;
-    ui.painter().galley(pos, g, Color32::WHITE);
     resp.on_hover_text(tooltip)
 }

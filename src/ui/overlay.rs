@@ -2,6 +2,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use eframe::egui::{
     self, CentralPanel, Color32, CornerRadius, CursorIcon, Frame, Margin, Pos2, Rect,
     ResizeDirection, RichText, Sense, Stroke, ViewportCommand, ViewportId, WindowLevel,
@@ -35,9 +37,9 @@ use crate::ui::theme::{
     QUESTION_STRIP_HEIGHT, SECTION_SPACING, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
     THEM_SPEAKER, TOOLBAR_BG, TOOLBAR_HEIGHT, TRANSCRIPT_CARD_BG, TRANSCRIPT_CARD_PADDING,
     WINDOW_BG, WINDOW_RADIUS, accent_button, answer_gradient_button, configure_glass_visuals,
-    end_danger_button, icon_button, icon_button_active, install_windows_fonts, paint_brand_icon,
-    paint_bullet_dot, paint_chat_icon, paint_question_waveform, paint_resize_grip,
-    paint_sparkle_icon, segmented_level_meter, toggle_switch, toolbar_pill_button, with_alpha,
+    icon_button, icon_button_active, install_windows_fonts, paint_brand_icon, paint_bullet_dot,
+    paint_chat_icon, paint_question_waveform, paint_resize_grip, paint_sparkle_icon,
+    segmented_level_meter, toggle_switch, toolbar_pill_button, with_alpha,
 };
 
 const RESIZE_BORDER: f32 = 5.0;
@@ -169,6 +171,9 @@ pub struct OverlayApp {
     export_tx: mpsc::Sender<Result<Option<std::path::PathBuf>, String>>,
     export_rx: mpsc::Receiver<Result<Option<std::path::PathBuf>, String>>,
     export_dialog_open: bool,
+    screen_tx: mpsc::Sender<Result<String, String>>,
+    screen_rx: mpsc::Receiver<Result<String, String>>,
+    screen_capturing: bool,
     active_them_start_sample: Option<u64>,
     editing_turn_id: Option<u64>,
     inline_rename_draft: String,
@@ -307,6 +312,7 @@ impl OverlayApp {
         let initial_speaker_engine = SpeakerEngineState::InitError("Initializing...".to_string());
         let (update_tx, update_rx) = mpsc::channel::<UpdateStatus>(16);
         let (export_tx, export_rx) = mpsc::channel::<Result<Option<std::path::PathBuf>, String>>(4);
+        let (screen_tx, screen_rx) = mpsc::channel::<Result<String, String>>(4);
         let initial_update_status = UpdateStatus::Idle;
         spawn_update_check(
             &tokio_handle,
@@ -413,6 +419,9 @@ impl OverlayApp {
             export_tx,
             export_rx,
             export_dialog_open: false,
+            screen_tx,
+            screen_rx,
+            screen_capturing: false,
             active_them_start_sample: None,
             editing_turn_id: None,
             inline_rename_draft: String::new(),
@@ -1397,8 +1406,14 @@ impl eframe::App for OverlayApp {
         self.process_speaker_events();
         self.process_update_events(ctx);
         self.process_export_events(ctx);
+        self.process_screen_events();
         self.process_answer_events();
         self.sync_settings_bridge(ctx);
+
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Comma)) {
+            self.show_settings = !self.show_settings;
+            self.needs_affinity_recheck = true;
+        }
 
         if self.needs_affinity_recheck
             || self.last_affinity_check.elapsed() >= AFFINITY_RECHECK_INTERVAL
@@ -1522,6 +1537,73 @@ impl OverlayApp {
         self.transcript_store.latest_them_line()
     }
 
+    fn trigger_screenshot_answer(&mut self) {
+        if self.screen_capturing {
+            return;
+        }
+        self.screen_capturing = true;
+        self.transient_notice = Some("Capturing background display...".to_string());
+
+        // If Screenshot Debug Mode was ON, temporarily exclude MeetMate so it isn't in its own capture.
+        let temporarily_excluded = !self.exclude_from_capture;
+        if temporarily_excluded
+            && let Some(hwnd) = self.root_hwnd
+        {
+            let _ = platform::capture_guard::set_capture_exclusion(
+                &[(hwnd, "Main Overlay".to_string())],
+                true,
+            );
+        }
+
+        let hwnd_opt = self.root_hwnd;
+        let tx = self.screen_tx.clone();
+        let repaint = Arc::clone(&self.repaint_cb);
+        std::thread::Builder::new()
+            .name("meetmate-screen-capture".to_string())
+            .spawn(move || {
+                if temporarily_excluded {
+                    std::thread::sleep(Duration::from_millis(55));
+                }
+                let res = platform::screen_capture::capture_background_display(hwnd_opt)
+                    .map(|shot| {
+                        tracing::debug!(
+                            width = shot.width,
+                            height = shot.height,
+                            bytes = shot.jpeg_bytes.len(),
+                            "Captured background display in memory"
+                        );
+                        BASE64_STANDARD.encode(&shot.jpeg_bytes)
+                    });
+                let _ = tx.try_send(res);
+                repaint();
+            })
+            .ok();
+    }
+
+    fn process_screen_events(&mut self) {
+        while let Ok(res) = self.screen_rx.try_recv() {
+            self.screen_capturing = false;
+            if !self.exclude_from_capture {
+                // Restore Screenshot Debug Mode visibility if user had it toggled ON.
+                self.needs_affinity_recheck = true;
+            }
+            match res {
+                Ok(b64) => {
+                    let transcript_2min = self.transcript_store.recent_two_minutes(Instant::now());
+                    let _ = self.answer_handle.cmd_tx.try_send(AnswerCommand::AskScreen {
+                        image_jpeg_b64: b64,
+                        transcript_2min,
+                    });
+                    self.transient_notice =
+                        Some("Analyzing background screen for question/task...".to_string());
+                }
+                Err(err) => {
+                    self.transient_notice = Some(err);
+                }
+            }
+        }
+    }
+
     fn render_toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, on_resize_edge: bool) {
         let rect = Rect::from_min_size(
             ui.cursor().min,
@@ -1544,9 +1626,8 @@ impl OverlayApp {
         bar_ui.set_clip_rect(inner_rect);
 
         let width = inner_rect.width();
-        let show_secondary_inline = width >= 685.0;
-        let show_full_labels = width >= 715.0;
-        let compact_title = width < 500.0;
+        let show_screenshot_label = width >= 610.0;
+        let compact_title = width < 480.0;
         let mut more_anchor_rect: Option<Rect> = None;
 
         let header_resp = bar_ui.horizontal_centered(|ui| {
@@ -1629,21 +1710,57 @@ impl OverlayApp {
                 self.trigger_answer_now();
             }
 
+            let ss_lbl = if self.screen_capturing {
+                Some("Analyzing...")
+            } else if show_screenshot_label {
+                Some("Screenshot")
+            } else {
+                None
+            };
+            if toolbar_pill_button(
+                ui,
+                HeaderIcon::Screenshot,
+                ss_lbl,
+                self.screen_capturing,
+                "Capture background display, detect visible question or coding task, and show answer",
+            )
+            .clicked()
+            {
+                self.trigger_screenshot_answer();
+            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let mut right_start = ui.max_rect().right();
 
-                let end_resp = end_danger_button(ui, "End", "End session & quit MeetMate");
-                right_start = right_start.min(end_resp.rect.left());
-                if end_resp.clicked() {
+                let close_resp = icon_button(
+                    ui,
+                    HeaderIcon::Close,
+                    "Close / End MeetMate session",
+                );
+                right_start = right_start.min(close_resp.rect.left());
+                if close_resp.clicked() {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+
+                let hide_key = self.hotkey_label(HotkeyAction::ToggleVisibility);
+                let min_resp = icon_button(
+                    ui,
+                    HeaderIcon::Minimize,
+                    &format!("Minimize / Hide overlay ({hide_key})"),
+                );
+                right_start = right_start.min(min_resp.rect.left());
+                if min_resp.clicked() {
+                    self.visible = false;
+                    self.show_settings = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 }
 
                 let more_resp = icon_button_active(
                     ui,
                     HeaderIcon::More,
                     self.show_more_menu,
-                    "More actions & shortcuts",
+                    "More (Settings, Pause, Export, Debug Capture)",
                 );
                 right_start = right_start.min(more_resp.rect.left());
                 more_anchor_rect = Some(more_resp.rect);
@@ -1672,62 +1789,6 @@ impl OverlayApp {
                 }
                 if move_resp.drag_started_by(egui::PointerButton::Primary) {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                }
-
-                let settings_resp = if show_secondary_inline {
-                    toolbar_pill_button(
-                        ui,
-                        HeaderIcon::Settings,
-                        if show_full_labels { Some("Settings") } else { None },
-                        self.show_settings,
-                        "Open Settings (AI keys, audio devices, capture protection)",
-                    )
-                } else {
-                    icon_button_active(
-                        ui,
-                        HeaderIcon::Settings,
-                        self.show_settings,
-                        "Open Settings",
-                    )
-                };
-                right_start = right_start.min(settings_resp.rect.left());
-                if settings_resp.clicked() {
-                    self.show_settings = !self.show_settings;
-                    self.needs_affinity_recheck = true;
-                }
-
-                if show_secondary_inline {
-                    let chat_resp = toolbar_pill_button(
-                        ui,
-                        HeaderIcon::Chat,
-                        if show_full_labels { Some("Chat") } else { None },
-                        !self.transcript_collapsed,
-                        "Show or collapse Live Transcript panel",
-                    );
-                    right_start = right_start.min(chat_resp.rect.left());
-                    if chat_resp.clicked() {
-                        self.transcript_collapsed = !self.transcript_collapsed;
-                        if !self.transcript_collapsed {
-                            self.qa_expanded = false;
-                        }
-                    }
-
-                    let ss_active = !self.exclude_from_capture;
-                    let ss_resp = toolbar_pill_button(
-                        ui,
-                        HeaderIcon::Screenshot,
-                        if show_full_labels { Some("Screenshot") } else { None },
-                        ss_active,
-                        "Toggle Screenshot Debug Mode (makes overlay temporarily visible in captures)",
-                    );
-                    right_start = right_start.min(ss_resp.rect.left());
-                    if ss_resp.clicked() {
-                        self.exclude_from_capture = !self.exclude_from_capture;
-                        self.needs_affinity_recheck = true;
-                        if let Ok(mut bridge) = self.settings_bridge.lock() {
-                            bridge.exclude_from_capture = self.exclude_from_capture;
-                        }
-                    }
                 }
 
                 right_start
@@ -1774,8 +1835,14 @@ impl OverlayApp {
                     .stroke(Stroke::new(1.0, CARD_BORDER))
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
-                        ui.set_min_width(204.0);
+                        ui.set_min_width(214.0);
                         ui.spacing_mut().item_spacing.y = 4.0;
+
+                        if ui.button("Settings...  (Ctrl+,)").clicked() {
+                            self.show_settings = !self.show_settings;
+                            self.needs_affinity_recheck = true;
+                            close_menu = true;
+                        }
 
                         let pause_key = self.hotkey_label(HotkeyAction::TogglePause);
                         let pause_lbl = if self.paused {
