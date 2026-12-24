@@ -195,6 +195,10 @@ pub struct OverlayApp {
     models_status: String,
     transient_notice: Option<String>,
     transcript_collapsed: bool,
+    transcript_follow_bottom: bool,
+    transcript_scroll_to_bottom: bool,
+    last_transcript_offset_y: f32,
+    last_transcript_max_offset: f32,
     qa_expanded: bool,
     show_more_menu: bool,
     copied_feedback_at: Option<Instant>,
@@ -443,6 +447,10 @@ impl OverlayApp {
             models_status,
             transient_notice: None,
             transcript_collapsed: false,
+            transcript_follow_bottom: true,
+            transcript_scroll_to_bottom: false,
+            last_transcript_offset_y: 0.0,
+            last_transcript_max_offset: 0.0,
             qa_expanded: false,
             show_more_menu: false,
             copied_feedback_at: None,
@@ -630,6 +638,10 @@ impl OverlayApp {
                     }
                     self.transcript_store
                         .apply_interim(speaker, text, Instant::now());
+                    if self.transcript_follow_bottom {
+                        self.transcript_scroll_to_bottom = true;
+                        ctx.request_repaint();
+                    }
                 }
                 SttEvent::Final {
                     source,
@@ -641,6 +653,10 @@ impl OverlayApp {
                         self.transcript_store
                             .apply_final(speaker, text, Instant::now())
                     {
+                        if self.transcript_follow_bottom {
+                            self.transcript_scroll_to_bottom = true;
+                            ctx.request_repaint();
+                        }
                         if let Some(ms) = end_of_speech_delay_ms {
                             self.transient_notice =
                                 Some(format!("{} final ({ms} ms)", source.label()));
@@ -931,6 +947,10 @@ impl OverlayApp {
 
     fn clear_content(&mut self) {
         self.transcript_store.clear();
+        self.transcript_follow_bottom = true;
+        self.transcript_scroll_to_bottom = true;
+        self.last_transcript_offset_y = 0.0;
+        self.last_transcript_max_offset = 0.0;
         self.recent_questions.clear();
         self.answer_history.clear();
         self.active_answer_idx = 0;
@@ -2501,6 +2521,27 @@ impl OverlayApp {
                         self.transcript_collapsed = !self.transcript_collapsed;
                         if !self.transcript_collapsed {
                             self.qa_expanded = false;
+                            if self.transcript_follow_bottom {
+                                self.transcript_scroll_to_bottom = true;
+                            }
+                        }
+                    }
+                    if !self.transcript_collapsed && !self.transcript_follow_bottom {
+                        let jump_btn = egui::Button::new(
+                            RichText::new("↓ Latest")
+                                .size(11.0)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(with_alpha(PRIMARY_ACCENT, 180))
+                        .stroke(Stroke::new(1.0, BUTTON_HOVER))
+                        .corner_radius(CornerRadius::same(PILL_RADIUS));
+                        if ui
+                            .add(jump_btn)
+                            .on_hover_text("Resume auto-scrolling to live speech")
+                            .clicked()
+                        {
+                            self.transcript_follow_bottom = true;
+                            self.transcript_scroll_to_bottom = true;
                         }
                     }
                 });
@@ -2509,11 +2550,14 @@ impl OverlayApp {
             if !self.transcript_collapsed {
                 ui.add_space(4.0);
                 let scroll_h = ui.available_height().max(20.0);
-                egui::ScrollArea::vertical()
+                let snap_bottom =
+                    self.transcript_follow_bottom && self.transcript_scroll_to_bottom;
+                let scroll_out = egui::ScrollArea::vertical()
                     .id_salt("transcript_scroll")
                     .max_height(scroll_h)
                     .auto_shrink([false, false])
-                    .stick_to_bottom(true)
+                    .animated(!snap_bottom)
+                    .stick_to_bottom(self.transcript_follow_bottom)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         if self.transcript_store.items().is_empty() {
@@ -2714,7 +2758,54 @@ impl OverlayApp {
                                 ui.add_space(3.0);
                             }
                         }
+                        let (_, bottom_marker) =
+                            ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+                        if snap_bottom {
+                            bottom_marker.scroll_to_me(Some(egui::Align::BOTTOM));
+                        }
                     });
+
+                let max_offset =
+                    (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+                let cur_offset = scroll_out.state.clamped_offset().y;
+                let at_bottom = max_offset <= 1.0 || cur_offset >= max_offset - 8.0;
+                let (hover_pos, wheel_up) = ui.ctx().input(|i| {
+                    (
+                        i.pointer.hover_pos(),
+                        i.smooth_scroll_delta.y > 0.5,
+                    )
+                });
+                let over_scroll = hover_pos
+                    .map(|p| scroll_out.inner_rect.contains(p))
+                    .unwrap_or(false);
+                let max_unchanged = (max_offset - self.last_transcript_max_offset).abs() <= 1.0;
+                let user_moved_up = (over_scroll && wheel_up)
+                    || (!snap_bottom
+                        && max_unchanged
+                        && cur_offset + 4.0 < self.last_transcript_offset_y);
+
+                if user_moved_up {
+                    self.transcript_follow_bottom = false;
+                    self.transcript_scroll_to_bottom = false;
+                } else if !self.transcript_follow_bottom && at_bottom && max_offset > 1.0 {
+                    self.transcript_follow_bottom = true;
+                }
+
+                if self.transcript_follow_bottom && !max_unchanged {
+                    self.transcript_scroll_to_bottom = true;
+                    ui.ctx().request_repaint();
+                } else if self.transcript_follow_bottom
+                    && max_offset > 1.0
+                    && cur_offset < max_offset - 2.0
+                {
+                    self.transcript_scroll_to_bottom = true;
+                    ui.ctx().request_repaint();
+                } else {
+                    self.transcript_scroll_to_bottom = false;
+                }
+
+                self.last_transcript_offset_y = cur_offset;
+                self.last_transcript_max_offset = max_offset;
             }
         }
     }
