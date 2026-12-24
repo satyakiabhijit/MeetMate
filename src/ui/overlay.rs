@@ -1432,16 +1432,27 @@ impl eframe::App for OverlayApp {
 
             ui.add_space(CONTROL_SPACING);
 
-            let footer_h = 22.0;
-            let spacing_y = ui.spacing().item_spacing.y;
-            let body_h = (ui.available_height() - footer_h - spacing_y).max(60.0);
-            ui.allocate_ui(egui::vec2(ui.available_width(), body_h), |ui| {
-                ui.set_clip_rect(ui.max_rect());
-                ui.set_max_height(body_h);
-                self.render_body(ui, &ctx);
-            });
+            let avail = ui.available_rect_before_wrap();
+            let footer_h = 20.0;
+            let footer_gap = 6.0;
+            let body_h = (avail.height() - footer_h - footer_gap).max(40.0);
+            let body_rect = Rect::from_min_max(
+                avail.min,
+                Pos2::new(avail.right(), avail.top() + body_h),
+            );
+            let footer_rect = Rect::from_min_max(
+                Pos2::new(avail.left(), (body_rect.bottom() + footer_gap).min(avail.bottom())),
+                avail.right_bottom(),
+            );
+            ui.allocate_rect(avail, Sense::hover());
 
-            self.render_footer(ui);
+            let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
+            body_ui.set_clip_rect(body_rect);
+            self.render_body(&mut body_ui, &ctx);
+
+            let mut footer_ui = ui.new_child(egui::UiBuilder::new().max_rect(footer_rect));
+            footer_ui.set_clip_rect(footer_rect);
+            self.render_footer(&mut footer_ui);
         });
 
         if self.show_settings {
@@ -1683,29 +1694,36 @@ impl OverlayApp {
             * 220.0)
             .round() as u8;
 
-        let total_h = ui.available_height().max(150.0);
-        let item_y = ui.spacing().item_spacing.y;
-        let spacing = (SECTION_SPACING - item_y).max(4.0);
-        let avail_cards_h = (total_h - spacing - item_y * 2.0).max(120.0);
+        let body_rect = ui.max_rect();
+        let gap = SECTION_SPACING;
+        let avail_cards_h = (body_rect.height() - gap).max(96.0);
         let (answer_h, transcript_h) = compute_overlay_card_heights(avail_cards_h);
+        let answer_rect = Rect::from_min_size(
+            body_rect.min,
+            egui::vec2(body_rect.width(), answer_h),
+        );
+        let transcript_rect = Rect::from_min_size(
+            Pos2::new(body_rect.left(), answer_rect.bottom() + gap),
+            egui::vec2(body_rect.width(), transcript_h),
+        );
         let current_answer = self.answer_history.get(self.active_answer_idx).cloned();
 
         // Suggested Answer Card: primary hero component (~70% at default size, absorbs resize growth).
-        ui.allocate_ui(egui::vec2(ui.available_width(), answer_h), |ui| {
-            ui.set_max_height(answer_h);
-            ui.set_clip_rect(ui.max_rect());
-            Frame::new()
-                .fill(with_alpha(ANSWER_CARD_BRIGHT_BG, answer_alpha))
-                .corner_radius(CornerRadius::same(CARD_RADIUS))
-                .stroke(Stroke::new(1.2, with_alpha(PRIMARY_ACCENT, 195)))
-                .inner_margin(Margin::same(ANSWER_CARD_PADDING))
-                .show(ui, |ui| {
-                    let avail = ui.available_size();
-                    ui.set_min_size(avail);
-                    ui.set_max_height(avail.y);
-                    let is_streaming = current_answer
-                        .as_ref()
-                        .is_some_and(|e| e.status == AnswerEntryStatus::Streaming);
+        ui.painter().rect(
+            answer_rect,
+            CornerRadius::same(CARD_RADIUS),
+            with_alpha(ANSWER_CARD_BRIGHT_BG, answer_alpha),
+            Stroke::new(1.2, with_alpha(PRIMARY_ACCENT, 195)),
+            egui::StrokeKind::Inside,
+        );
+        let answer_inner_rect = answer_rect.shrink(ANSWER_CARD_PADDING as f32);
+        {
+            let mut ans_ui = ui.new_child(egui::UiBuilder::new().max_rect(answer_inner_rect));
+            ans_ui.set_clip_rect(answer_inner_rect);
+            let ui = &mut ans_ui;
+            let is_streaming = current_answer
+                .as_ref()
+                .is_some_and(|e| e.status == AnswerEntryStatus::Streaming);
 
                     // Pinned heading, navigation, Copy, and Answer controls stay visible while scrolling.
                     ui.horizontal(|ui| {
@@ -1995,24 +2013,21 @@ impl OverlayApp {
                                 }
                             }
                         });
-                });
-        });
-
-        ui.add_space(spacing);
+        }
 
         // Live Transcript Card: darker, quieter, compact reference (~30% / ~100px max at default size).
-        ui.allocate_ui(egui::vec2(ui.available_width(), transcript_h), |ui| {
-            ui.set_max_height(transcript_h);
-            ui.set_clip_rect(ui.max_rect());
-            Frame::new()
-                .fill(with_alpha(TRANSCRIPT_CARD_QUIET_BG, transcript_alpha))
-                .corner_radius(CornerRadius::same(CARD_RADIUS))
-                .stroke(Stroke::new(1.0, with_alpha(CARD_BORDER, 150)))
-                .inner_margin(Margin::same(TRANSCRIPT_CARD_PADDING))
-                .show(ui, |ui| {
-                    let avail = ui.available_size();
-                    ui.set_min_size(avail);
-                    ui.set_max_height(avail.y);
+        ui.painter().rect(
+            transcript_rect,
+            CornerRadius::same(CARD_RADIUS),
+            with_alpha(TRANSCRIPT_CARD_QUIET_BG, transcript_alpha),
+            Stroke::new(1.0, with_alpha(CARD_BORDER, 150)),
+            egui::StrokeKind::Inside,
+        );
+        let transcript_inner_rect = transcript_rect.shrink(TRANSCRIPT_CARD_PADDING as f32);
+        {
+            let mut tr_ui = ui.new_child(egui::UiBuilder::new().max_rect(transcript_inner_rect));
+            tr_ui.set_clip_rect(transcript_inner_rect);
+            let ui = &mut tr_ui;
 
                     ui.horizontal(|ui| {
                         paint_chat_icon(ui, Color32::from_rgb(0x94, 0xA3, 0xB8));
@@ -2244,8 +2259,7 @@ impl OverlayApp {
                                 }
                             }
                         });
-                });
-        });
+        }
     }
 
     fn render_footer(&mut self, ui: &mut egui::Ui) {
@@ -2417,12 +2431,33 @@ impl OverlayApp {
 
                     ui.add_space(CONTROL_SPACING);
 
-                    let scroll_h = (ui.available_height() - 22.0).max(80.0);
-                    ui.allocate_ui(egui::vec2(ui.available_width(), scroll_h), |ui| {
-                        ui.set_max_height(scroll_h);
-                        ui.set_clip_rect(ui.max_rect());
+                    let avail = ui.available_rect_before_wrap();
+                    let footer_h = 18.0;
+                    let footer_gap = 6.0;
+                    let scroll_rect = Rect::from_min_max(
+                        avail.min,
+                        Pos2::new(
+                            avail.right(),
+                            (avail.bottom() - footer_h - footer_gap).max(avail.top() + 40.0),
+                        ),
+                    );
+                    let settings_footer_rect = Rect::from_min_max(
+                        Pos2::new(
+                            avail.left(),
+                            (scroll_rect.bottom() + footer_gap).min(avail.bottom()),
+                        ),
+                        avail.right_bottom(),
+                    );
+                    ui.allocate_rect(avail, Sense::hover());
+
+                    {
+                        let mut scroll_ui =
+                            ui.new_child(egui::UiBuilder::new().max_rect(scroll_rect));
+                        scroll_ui.set_clip_rect(scroll_rect);
+                        let ui = &mut scroll_ui;
                         egui::ScrollArea::vertical()
                             .id_salt("settings_scroll")
+                            .max_height(scroll_rect.height().max(40.0))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 let Ok(mut state_guard) = bridge.lock() else {
@@ -3331,19 +3366,26 @@ impl OverlayApp {
                                     }
                                 }
                             });
-                    });
+                    }
 
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Drag header to move • Drag edges to resize")
-                                .size(11.0)
-                                .color(TEXT_MUTED),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            paint_resize_grip(ui);
+                    {
+                        let mut footer_ui =
+                            ui.new_child(egui::UiBuilder::new().max_rect(settings_footer_rect));
+                        footer_ui.set_clip_rect(settings_footer_rect);
+                        footer_ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Drag header to move • Drag edges to resize")
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    paint_resize_grip(ui);
+                                },
+                            );
                         });
-                    });
+                    }
                 });
 
                 if popup_ctx.input(|i| i.viewport().close_requested()) {
