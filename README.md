@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/meetmate.png" width="112" alt="MeetMate">
+</p>
+
 <h1 align="center">MeetMate</h1>
 
 <p align="center">

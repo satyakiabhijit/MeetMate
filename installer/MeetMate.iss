@@ -17,6 +17,8 @@ OutputBaseFilename=MeetMate-Setup-{#MyAppVersion}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=meetmate.ico
+UninstallDisplayIcon={app}\MeetMate.exe
 CloseApplications=yes
 RestartApplications=no
 

@@ -28,16 +28,24 @@ fn main() -> eframe::Result<()> {
     let config = AppConfig::load();
     let (hotkey_tx, hotkey_rx) = mpsc::channel::<HotkeyAction>(32);
 
+    let app_icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/meetmate-256.png"))
+        .ok();
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("MeetMate")
+        .with_inner_size([config.default_width, config.default_height])
+        .with_min_inner_size([360.0, 240.0])
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_resizable(true)
+        .with_window_level(egui::WindowLevel::AlwaysOnTop);
+    if let Some(icon) = app_icon {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
     let native_options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("MeetMate")
-            .with_inner_size([config.default_width, config.default_height])
-            .with_min_inner_size([360.0, 240.0])
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_resizable(true)
-            .with_window_level(egui::WindowLevel::AlwaysOnTop),
+        viewport,
         ..Default::default()
     };
 
