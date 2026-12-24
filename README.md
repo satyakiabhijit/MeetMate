@@ -71,7 +71,7 @@ Get the latest Windows installer (`MeetMate-Setup-<version>.exe`) or portable bi
 1. Download and run **`MeetMate-Setup-<version>.exe`** (installs per-user to `%LOCALAPPDATA%\Programs\MeetMate` — no admin UAC prompt needed).
 2. Launch **MeetMate** from the Start Menu or Desktop shortcut.
 
-*(If you don't see a release on the Releases page yet, GitHub Actions builds and publishes one automatically whenever a `v*` version tag is pushed — see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).)*
+*(Every push to `main` automatically builds and publishes the latest Windows Setup release, keeping the current and previous versions — see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).)*
 
 ## First launch
 

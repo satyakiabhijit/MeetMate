@@ -62,15 +62,9 @@ src/
 
 ## Automated GitHub Releases
 
-[`.github/workflows/release.yml`](../.github/workflows/release.yml) runs on every push to `main` and on `v*` tags:
-- Push to `main`: runs `cargo test --locked`, compiles `MeetMate.exe`, packages `MeetMate-Setup-<version>.exe`, and uploads workflow artifacts.
-- Push a `v*` tag (or trigger `workflow_dispatch` with `release_tag`): publishes a **GitHub Release** with `MeetMate-Setup-<version>.exe`, `MeetMate.exe`, and `SHA256SUMS.txt`.
-
-```powershell
-# Bump version in Cargo.toml / Cargo.lock if desired, commit, then tag:
-git tag v0.1.1
-git push origin v0.1.1
-```
+[`.github/workflows/release.yml`](../.github/workflows/release.yml) runs on every push to `main`, `v*` tags, and manual `workflow_dispatch`:
+- Every push to `main` automatically increments the patch version above the latest release (or uses an explicit bump in `Cargo.toml` / `v*` tag), runs `cargo test --locked`, builds `MeetMate.exe` + `MeetMate-Setup-<version>.exe` + `SHA256SUMS.txt`, and publishes a **GitHub Release**.
+- Only the **2 newest releases** (current + previous) are retained on GitHub Releases; older releases/tags are pruned automatically.
 
 Once published, installed MeetMate copies update in one click via **Settings → General → App Updates → One-Click Update**.
 
