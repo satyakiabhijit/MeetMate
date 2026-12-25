@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 #[cfg(windows)]
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 #[cfg(windows)]
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
@@ -14,14 +14,16 @@ use windows::Win32::System::Com::{
 #[cfg(windows)]
 use windows::Win32::System::Threading::GetCurrentProcessId;
 #[cfg(windows)]
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowDisplayAffinity,
-    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetWindow,
+    GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    IsWindowVisible, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 #[cfg(windows)]
 use windows::core::BOOL;
@@ -231,6 +233,104 @@ fn update_ex_style_bits(hwnd: HWND, set_bits: isize, clear_bits: isize) {
             )
         };
     }
+}
+
+/// Read current physical cursor position in screen coordinates.
+pub fn cursor_screen_pos() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Read physical cursor coordinates and window bounding rectangle `(left, top, right, bottom)`.
+pub fn cursor_and_window_rect(hwnd_raw: isize) -> Option<((i32, i32), (i32, i32, i32, i32))> {
+    #[cfg(windows)]
+    {
+        if hwnd_raw == 0 {
+            return None;
+        }
+        let cursor = cursor_screen_pos()?;
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(HWND(hwnd_raw as *mut _), &mut rc) }.is_ok() {
+            Some((cursor, (rc.left, rc.top, rc.right, rc.bottom)))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+        None
+    }
+}
+
+/// Return whether the physical primary mouse button is currently held down.
+pub fn is_left_mouse_down() -> bool {
+    #[cfg(windows)]
+    {
+        (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Move (or move+resize) a window immediately without stealing OS keyboard/foreground focus.
+pub fn set_window_pos_noactivate(hwnd_raw: isize, x: i32, y: i32, w: i32, h: i32, resize: bool) {
+    #[cfg(windows)]
+    {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        if !resize {
+            flags |= SWP_NOSIZE;
+        }
+        let _ = unsafe { SetWindowPos(HWND(hwnd_raw as *mut _), None, x, y, w, h, flags) };
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd_raw, x, y, w, h, resize);
+    }
+}
+
+/// Compute clamped `(left, top, right, bottom)` for manual edge/corner resizing.
+pub fn compute_resized_window_rect(
+    west: bool,
+    east: bool,
+    north: bool,
+    south: bool,
+    start: (i32, i32, i32, i32),
+    dx: i32,
+    dy: i32,
+    min_w: i32,
+    min_h: i32,
+) -> (i32, i32, i32, i32) {
+    let (mut left, mut top, mut right, mut bottom) = start;
+    if west {
+        left = (start.0 + dx).min(start.2 - min_w);
+    }
+    if east {
+        right = (start.2 + dx).max(start.0 + min_w);
+    }
+    if north {
+        top = (start.1 + dy).min(start.3 - min_h);
+    }
+    if south {
+        bottom = (start.3 + dy).max(start.1 + min_h);
+    }
+    (left, top, right, bottom)
 }
 
 /// Apply `WDA_EXCLUDEFROMCAPTURE` (when `exclude == true`) or `WDA_NONE` (when `exclude == false`,
@@ -515,5 +615,15 @@ mod tests {
         assert!(!status.exclusion_enabled);
         assert!(!status.all_protected);
         assert!(status.failure_summary.is_some());
+    }
+
+    #[test]
+    fn resized_rect_clamps_to_minimum_dimensions_without_flipping_opposite_edge() {
+        let start = (100, 100, 860, 620);
+        let (l, t, r, b) = compute_resized_window_rect(true, false, true, false, start, 1000, 1000, 360, 280);
+        assert_eq!(r, 860);
+        assert_eq!(b, 620);
+        assert_eq!(r - l, 360);
+        assert_eq!(b - t, 280);
     }
 }

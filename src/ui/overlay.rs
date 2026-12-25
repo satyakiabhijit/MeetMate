@@ -204,6 +204,8 @@ pub struct OverlayApp {
     qa_expanded: bool,
     show_more_menu: bool,
     copied_feedback_at: Option<Instant>,
+    manual_drag_anchor: Option<(i32, i32, i32, i32)>,
+    manual_resize_anchor: Option<(ResizeDirection, i32, i32, (i32, i32, i32, i32))>,
     settings_bridge: Arc<Mutex<SettingsBridge>>,
 }
 
@@ -458,6 +460,8 @@ impl OverlayApp {
             qa_expanded: false,
             show_more_menu: false,
             copied_feedback_at: None,
+            manual_drag_anchor: None,
+            manual_resize_anchor: None,
             settings_bridge,
         }
     }
@@ -1448,6 +1452,31 @@ impl OverlayApp {
             .map(|b| b.display())
             .unwrap_or_else(|| "Unbound".to_string())
     }
+
+    fn start_window_drag(&mut self, ctx: &egui::Context) {
+        if let Some(hwnd) = self.root_hwnd
+            && let Some(((cx, cy), (l, t, _, _))) =
+                platform::capture_guard::cursor_and_window_rect(hwnd)
+        {
+            self.manual_drag_anchor = Some((cx, cy, l, t));
+            self.manual_resize_anchor = None;
+            ctx.request_repaint();
+            return;
+        }
+        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+
+    fn start_window_resize(&mut self, ctx: &egui::Context, dir: ResizeDirection) {
+        if let Some(hwnd) = self.root_hwnd
+            && let Some(((cx, cy), rect)) = platform::capture_guard::cursor_and_window_rect(hwnd)
+        {
+            self.manual_resize_anchor = Some((dir, cx, cy, rect));
+            self.manual_drag_anchor = None;
+            ctx.request_repaint();
+            return;
+        }
+        ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+    }
 }
 
 impl eframe::App for OverlayApp {
@@ -1496,6 +1525,66 @@ impl eframe::App for OverlayApp {
         let ctx = ui.ctx().clone();
         configure_glass_visuals(&ctx);
 
+        if let Some((scx, scy, sx, sy)) = self.manual_drag_anchor {
+            if !platform::capture_guard::is_left_mouse_down() {
+                self.manual_drag_anchor = None;
+            } else if let Some(hwnd) = self.root_hwnd
+                && let Some((cx, cy)) = platform::capture_guard::cursor_screen_pos()
+            {
+                platform::capture_guard::set_window_pos_noactivate(
+                    hwnd,
+                    sx + (cx - scx),
+                    sy + (cy - scy),
+                    0,
+                    0,
+                    false,
+                );
+                ctx.request_repaint();
+            }
+        }
+
+        if let Some((dir, scx, scy, start_rect)) = self.manual_resize_anchor {
+            if !platform::capture_guard::is_left_mouse_down() {
+                self.manual_resize_anchor = None;
+            } else if let Some(hwnd) = self.root_hwnd
+                && let Some((cx, cy)) = platform::capture_guard::cursor_screen_pos()
+            {
+                let ppp = ctx.pixels_per_point().max(1.0);
+                let min_w = (360.0 * ppp).round() as i32;
+                let min_h = (280.0 * ppp).round() as i32;
+                let (west, east, north, south) = match dir {
+                    ResizeDirection::West => (true, false, false, false),
+                    ResizeDirection::East => (false, true, false, false),
+                    ResizeDirection::North => (false, false, true, false),
+                    ResizeDirection::South => (false, false, false, true),
+                    ResizeDirection::NorthWest => (true, false, true, false),
+                    ResizeDirection::NorthEast => (false, true, true, false),
+                    ResizeDirection::SouthWest => (true, false, false, true),
+                    ResizeDirection::SouthEast => (false, true, false, true),
+                };
+                let (nl, nt, nr, nb) = platform::capture_guard::compute_resized_window_rect(
+                    west,
+                    east,
+                    north,
+                    south,
+                    start_rect,
+                    cx - scx,
+                    cy - scy,
+                    min_w,
+                    min_h,
+                );
+                platform::capture_guard::set_window_pos_noactivate(
+                    hwnd,
+                    nl,
+                    nt,
+                    nr - nl,
+                    nb - nt,
+                    true,
+                );
+                ctx.request_repaint();
+            }
+        }
+
         let outer_rect = ui.max_rect();
         let resize_dir = detect_resize_direction(&ctx, outer_rect);
         if let Some(dir) = resize_dir {
@@ -1503,7 +1592,7 @@ impl eframe::App for OverlayApp {
                 ctx.set_cursor_icon(resize_cursor(dir));
             }
             if ctx.input(|i| i.pointer.primary_pressed()) {
-                ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+                self.start_window_resize(&ctx, dir);
             }
         }
 
@@ -1698,16 +1787,20 @@ impl OverlayApp {
         let compact_title = width < 480.0;
         let mut more_anchor_rect: Option<Rect> = None;
 
+        let mut brand_end_x = inner_rect.left() + 24.0;
         let header_resp = bar_ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = if width < 430.0 { 5.0 } else { CONTROL_SPACING };
             paint_brand_icon(ui);
             if !compact_title {
-                ui.label(
+                let title_r = ui.label(
                     RichText::new("MeetMate")
                         .strong()
                         .size(15.0)
                         .color(TEXT_PRIMARY),
                 );
+                brand_end_x = title_r.rect.right();
+            } else {
+                brand_end_x = ui.cursor().min.x;
             }
 
             let (pill_label, dot_col, pill_fill, pill_txt) = if self.paused {
@@ -1887,6 +1980,7 @@ impl OverlayApp {
                         }
                     }
 
+                    let mut start_drag_now = false;
                     if show_move_btn {
                         let move_resp =
                             icon_button(ui, HeaderIcon::Move, "Drag to move MeetMate overlay")
@@ -1895,12 +1989,14 @@ impl OverlayApp {
                         if move_resp.hovered() && !self.config.cursor_undetectable {
                             ctx.set_cursor_icon(CursorIcon::Grab);
                         }
-                        if move_resp.drag_started_by(egui::PointerButton::Primary) {
-                            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                        if move_resp.drag_started_by(egui::PointerButton::Primary)
+                            || (move_resp.hovered() && ctx.input(|i| i.pointer.primary_pressed()))
+                        {
+                            start_drag_now = true;
                         }
                     }
 
-                    right_start
+                    (right_start, start_drag_now)
                 })
                 .inner;
 
@@ -1908,10 +2004,10 @@ impl OverlayApp {
                 || vis_hovered
                 || ans_resp.hovered()
                 || ss_resp.hovered();
-            (left_end, right_start, nav_hovered)
+            (left_end, right_start.0, nav_hovered, right_start.1)
         });
 
-        let (left_end, right_edge, nav_hovered) = header_resp.inner;
+        let (left_end, right_edge, nav_hovered, mut request_drag) = header_resp.inner;
         let drag_left = left_end + 8.0;
         let drag_right = right_edge - 8.0;
         if !on_resize_edge && !nav_hovered && drag_right > drag_left + 16.0 {
@@ -1930,9 +2026,36 @@ impl OverlayApp {
             {
                 ctx.set_cursor_icon(CursorIcon::Grab);
             }
-            if drag_sense.drag_started_by(egui::PointerButton::Primary) {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            if drag_sense.drag_started_by(egui::PointerButton::Primary)
+                || (drag_sense.hovered() && ctx.input(|i| i.pointer.primary_pressed()))
+            {
+                request_drag = true;
             }
+        }
+        if !on_resize_edge && !nav_hovered && brand_end_x > inner_rect.left() + 12.0 {
+            let brand_rect = Rect::from_min_max(
+                Pos2::new(inner_rect.left(), rect.top()),
+                Pos2::new(brand_end_x, rect.bottom()),
+            );
+            let brand_drag = ui.interact(
+                brand_rect,
+                ui.scope_id().with("brand_drag"),
+                Sense::click_and_drag(),
+            );
+            if brand_drag.hovered()
+                && !ctx.egui_is_using_pointer()
+                && !self.config.cursor_undetectable
+            {
+                ctx.set_cursor_icon(CursorIcon::Grab);
+            }
+            if brand_drag.drag_started_by(egui::PointerButton::Primary)
+                || (brand_drag.hovered() && ctx.input(|i| i.pointer.primary_pressed()))
+            {
+                request_drag = true;
+            }
+        }
+        if request_drag {
+            self.start_window_drag(ctx);
         }
 
         if self.show_more_menu {
